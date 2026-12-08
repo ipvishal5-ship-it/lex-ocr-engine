@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "court-ocr"
+version = "1.0.0"
+description = "KattyVision headless court filing engine (court_ocr)"
+requires-python = ">=3.10"
+dependencies = [
+    "pymupdf>=1.24.0",
+    "pillow>=10.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["court_ocr*"]

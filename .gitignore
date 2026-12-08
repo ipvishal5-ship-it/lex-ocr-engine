@@ -1,0 +1,6 @@
+*.pdf
+.case-work-*/
+manual-test/
+ocr 12-2-*/
+original-reference/
+__pycache__/

@@ -1,0 +1,35 @@
+# Court PDF workflow prototype
+
+## Desktop test app on this computer
+
+Double-click `Start OCR Rebuild.bat` in the parent folder. Select a tool, choose input files, set its options, and choose a new output PDF or split folder. For merge, reorder the inputs with the buttons. After processing, use **Open result** to view the PDF or the split-output folder. Keep the window open until the background job finishes. The elapsed timer shows total running time. Page percentages show how much of the current step has finished, including pages that already have text.
+
+**OCR workers** controls how many scanned pages Tesseract can read at once. Set it in **Prepare a case** or **PDF tools → OCR**. The desktop defaults to four workers on computers with at least four logical CPUs, and you can choose one to six. The result keeps the original page order even when pages finish in a different order. The command-line equivalent is `--workers 4`.
+
+The OCR timeout is per scanned page, not a limit on the whole document. It defaults to 600 seconds and can be changed in **Prepare a case** or the OCR tool. If a page exceeds the limit, the job stops and names the page; it does not silently skip it or publish an incomplete output. A long timeout does not guarantee a difficult page will succeed.
+
+The desktop layout follows the original KattyVision workspace. **Prepare a case** collects PDFs and images recursively in natural filename order, joins them, and runs the selected title page, OCR, page-numbering, seal, split and compact steps. Choose a results folder outside the documents folder; each run creates a new `<case>_prepared` folder and refuses to replace an existing one. The seal image must be outside the documents folder. If enabled, the title page is a simple title, not an indexed contents page. With Split enabled and a nonzero MB limit (one MB is 1,000,000 bytes), each part is measured and kept under both the page and size limits without resampling page images. If a single page cannot fit, the job stops without publishing. With Split disabled, an oversized result also stops without publishing. The seal check rejects placements where the target rectangle contains dark marks; it can flag harmless marks and cannot guarantee that every overlap is detected. The workflow rejects PDFs containing a signature byte-range marker because rewriting them would invalidate signatures. OCR uses the shared worker count, language and DPI settings. Inspect pages, OCR text, seals and portal limits before use.
+
+Compared with the original automation, batch processing, cancellation, the indexed contents page, page-map splitting, target-size image compression, weak-page OCR retries, advanced positioning and per-step progress are not yet implemented. Page numbering and sealing reject rotated or cropped pages. In-app preview, saved settings and PDF-to-Word conversion are also not implemented. Size-based split PDFs do not preserve document-level bookmarks or forms; review document structure before relying on them.
+
+The launcher uses the existing Python environment and language data on this computer plus the rebuild's local `work/deps` directory. It is not an installer or a portable release. To set up another computer, install the requirements into its own Python environment and Tesseract plus language data, then run `python desktop_app.py`. No source documents are uploaded by this app.
+
+This experimental command-line workflow renders pages for Tesseract and adds invisible text to the original PDF pages. PDFium maps text coordinates back to the original page, accounting for its rotation and visible crop. See the sample comparison for test coverage and release blockers.
+
+Install Python dependencies from requirements.txt in a separate virtual environment and install Tesseract with the required language data. Example:
+
+```
+python ocr_prototype.py input.pdf new-output.pdf --tesseract tesseract --language eng --dpi 300
+python cli.py ocr input.pdf searchable-hindi.pdf --language eng+hin --tessdata /path/to/tessdata
+python cli.py ocr input.pdf searchable-marathi.pdf --language eng+mar --tessdata /path/to/tessdata
+python cli.py --help
+python cli.py compact searchable.pdf searchable-compact.pdf
+```
+
+It passes through pages with at least 30 extractable characters and OCRs the others, fails on encrypted files, and refuses to overwrite output. OCR failure stops the job rather than silently dropping pages. It creates a temporary PDF in the output folder and publishes it with a non-overwriting rename on Windows or a hard link elsewhere. It does not modify the input. Run `python test_prototype.py` to check rendered pixels and text placement on generated scans.
+
+Use the bilingual settings above as starting points for Hindi or Marathi documents containing English labels and Latin digits. Both language packs must be in the selected folder. Keep language order explicit per job until the settings have been checked on representative documents.
+
+The CLI also offers merge, split, compress, cover, paginate and stamp commands. Cover titles are ASCII only. Pagination and stamping still reject rotated or cropped pages. Split uses page counts and may leave already-written parts if a later part fails. Compression is limited to content streams. The 30-character heuristic can skip pages containing both digital text and scanned content. Existing PDF bookmarks, metadata, signatures, annotations and form behavior still need verification. See [sample comparison](../SAMPLE-COMPARISON.md) for test results and language limitations.
+
+`compact` uses pikepdf to remove unreferenced resources and rewrite the PDF without resampling its images. It rejects files containing a PDF signature byte-range marker and refuses to overwrite a file. Its effect depends on the PDF. Review pikepdf's MPL-2.0 license and the licenses of its bundled libraries before distribution.

@@ -1,0 +1,23 @@
+﻿# Runtime dependencies (required). All free / open source, no subscription.
+#
+#   pip install -r requirements.txt
+#
+# Only two packages are needed - the whole pipeline (merge, OCR, compress,
+# paginate, stamp, split) runs on these plus the free Tesseract engine.
+# The lower bounds are the versions this was developed and tested against;
+# pip resolves the newest compatible release.
+pymupdf>=1.24.0      # PDF engine: merge, compress, page numbers, seal, split
+pillow>=10.0.0       # seal image preparation + placeholder seal drawing
+pdf2docx>=0.5.0      # PDF -> Word conversion that keeps layout (alignment, spacing, fonts)
+
+# ---------------------------------------------------------------------------
+# Optional extras. The app detects these at run time and degrades gracefully,
+# so they are NOT installed automatically - uncomment to enable:
+#
+#   ttkbootstrap>=1.10  modern flat theme; without it the app falls back to
+#                       plain tkinter, which still works but looks dated
+#   tkinterdnd2>=0.4.0  drag & drop of files onto the window
+# ---------------------------------------------------------------------------
+# Not pip-installable - SETUP.ps1 installs these instead:
+#   tesseract   OCR engine (Apache-2.0) - required for the OCR step
+#   ghostscript extra compression        - optional, AGPL
