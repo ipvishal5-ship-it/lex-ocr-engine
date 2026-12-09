@@ -1,0 +1,311 @@
+from __future__ import annotations
+
+import ast
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import socket
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from PIL import Image, ImageDraw
+from pypdf import PdfReader, PdfWriter
+from pypdf.generic import RectangleObject
+from reportlab.pdfgen.canvas import Canvas
+
+from court_ocr.cli import main as cli_main
+from court_ocr.config import Config
+from court_ocr.limits import MAX_OCR_JOBS, cpu_limit, effective_ocr_jobs
+from court_ocr.pdf_ops import (
+    QUALITY_LADDER,
+    CompressionLimitError,
+    _encode_part,
+    is_g4_eligible,
+    merge_files,
+    split_pdf,
+)
+from court_ocr.pipeline import Pipeline
+from court_ocr.util import MB, sha256_file
+
+
+def digital_pdf(path: Path, labels: list[str]) -> None:
+    pdf = Canvas(str(path), pagesize=(612, 792))
+    for label in labels:
+        pdf.drawString(50, 700, f"{label} — digital text preserved without rasterization")
+        pdf.showPage()
+    pdf.save()
+
+
+def noisy_image(seed: int, size: tuple[int, int] = (500, 700)) -> Image.Image:
+    rng = random.Random(seed)
+    return Image.frombytes("L", size, rng.randbytes(size[0] * size[1]))
+
+
+def text_image() -> Image.Image:
+    image = Image.new("L", (500, 700), 255)
+    draw = ImageDraw.Draw(image)
+    for row in range(10):
+        draw.rectangle((50, 60 + row * 50, 400, 66 + row * 50), fill=0)
+    return image
+
+
+def image_pdf(path: Path, images: list[Image.Image]) -> None:
+    images[0].save(path, "PDF", resolution=150, save_all=True, append_images=images[1:])
+
+
+class Stage1Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.inputs = self.root / "inputs"
+        self.output = self.root / "output"
+        self.work = self.root / "work"
+        self.inputs.mkdir()
+        self.output.mkdir()
+        self.work.mkdir()
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def config(self, *, pages: int = 42, max_mb: float = 19.6, compress: bool = True) -> Config:
+        return Config({
+            "case": {"name": "केस"},
+            "paths": {"input": str(self.inputs), "output": str(self.output), "work": str(self.work)},
+            "cover_page": {"enabled": False},
+            "ocr": {"enabled": False, "jobs": 999},
+            "compress": {"enabled": compress, "target_size_mb": max_mb},
+            "pagination": {"enabled": False},
+            "stamp": {"enabled": False},
+            "split": {
+                "enabled": True,
+                "max_pages_per_file": pages,
+                "max_size_mb": max_mb,
+                "keep_bookmark_boundaries": False,
+            },
+            "output": {"open_output_folder": False},
+        })
+
+    def test_merge_order_unicode_rotations_and_boxes(self) -> None:
+        first = self.inputs / "दस्तावेज़.pdf"
+        second = self.inputs / "第二.pdf"
+        digital_pdf(first, ["FIRST"])
+        digital_pdf(second, ["SECOND-A", "SECOND-B"])
+        writer = PdfWriter()
+        for page in PdfReader(second).pages:
+            writer.add_page(page)
+        writer.pages[0].rotate(90)
+        writer.pages[0].mediabox = RectangleObject([10, 20, 310, 620])
+        writer.pages[0].cropbox = RectangleObject([20, 30, 300, 600])
+        writer.pages[1].rotate(180)
+        writer.pages[1].mediabox = RectangleObject([0, 0, 400, 500])
+        writer.pages[1].cropbox = RectangleObject([5, 5, 395, 495])
+        rotated_first = PdfWriter()
+        rotated_first.add_page(PdfReader(first).pages[0]).rotate(270)
+        with second.open("wb") as stream:
+            writer.write(stream)
+        with first.open("wb") as stream:
+            rotated_first.write(stream)
+
+        merged = merge_files([second, first], self.root / "merged.pdf")
+        reader = PdfReader(merged.path)
+        self.assertEqual(merged.pages, 3)
+        self.assertEqual([page.rotation for page in reader.pages], [90, 180, 270])
+        self.assertEqual(list(reader.pages[0].mediabox), [10, 20, 310, 620])
+        self.assertEqual(list(reader.pages[0].cropbox), [20, 30, 300, 600])
+        self.assertEqual(list(reader.pages[1].mediabox), [0, 0, 400, 500])
+        self.assertIn("SECOND-A", reader.pages[0].extract_text())
+        self.assertIn("FIRST", reader.pages[2].extract_text())
+        self.assertEqual([entry[0] for entry in merged.entries], ["第二", "दस्तावेज़"])
+        self.assertEqual([(entry.first, entry.last) for entry in merged.documents], [(1, 2), (3, 3)])
+
+    def test_encrypted_corrupt_and_empty_inputs_fail_clearly(self) -> None:
+        encrypted = self.inputs / "encrypted.pdf"
+        writer = PdfWriter()
+        writer.add_blank_page(width=100, height=100)
+        writer.encrypt("secret")
+        with encrypted.open("wb") as stream:
+            writer.write(stream)
+        with self.assertRaisesRegex(ValueError, "encrypted PDFs are not supported"):
+            merge_files([encrypted], self.root / "encrypted-out.pdf")
+        corrupt = self.inputs / "corrupt.pdf"
+        corrupt.write_bytes(b"not a pdf")
+        with self.assertRaisesRegex(ValueError, "corrupt or unreadable PDF"):
+            merge_files([corrupt], self.root / "corrupt-out.pdf")
+        empty = self.inputs / "empty.pdf"
+        with empty.open("wb") as stream:
+            PdfWriter().write(stream)
+        with self.assertRaisesRegex(ValueError, "PDF has no pages"):
+            merge_files([empty], self.root / "empty-out.pdf")
+
+    def test_pipeline_report_manifest_determinism_and_no_network(self) -> None:
+        digital_pdf(self.inputs / "10-अंतिम.pdf", ["PAGE-3", "PAGE-4"])
+        digital_pdf(self.inputs / "2-प्रथम.pdf", ["PAGE-1", "PAGE-2"])
+        cfg = self.config()
+        pipeline = Pipeline(cfg)
+        self.assertLessEqual(pipeline.ocr_jobs, min(cpu_limit(), MAX_OCR_JOBS))
+        with patch("socket.create_connection", side_effect=AssertionError("network used")), patch.object(
+            socket.socket, "connect", side_effect=AssertionError("network used")
+        ):
+            first = pipeline.run()
+        report_path = Path(first.csv_report_path)
+        report_bytes = report_path.read_bytes()
+        output_bytes = [path.read_bytes() for path in first.outputs]
+        manifest_path = self.root / "manifest.json"
+        first.to_manifest(manifest_path)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(manifest),
+            {"ok", "engine_version", "index_pages", "warnings", "outputs", "csv_report_path", "steps"},
+        )
+        self.assertEqual(manifest["engine_version"], "ocr-rebuild-stage1")
+        self.assertEqual(manifest["index_pages"], 0)
+        with report_path.open(encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        documents = [row for row in rows if row["record_type"] == "document"]
+        parts = [row for row in rows if row["record_type"] == "part"]
+        self.assertEqual([row["document_name"] for row in documents], ["2-प्रथम.pdf", "10-अंतिम.pdf"])
+        self.assertEqual([(int(row["page_start"]), int(row["page_end"])) for row in documents], [(1, 2), (3, 4)])
+        self.assertEqual([(int(row["page_start"]), int(row["page_end"])) for row in parts], [(1, 4)])
+        for row in documents:
+            self.assertEqual(row["sha256"], sha256_file(self.inputs / row["document_name"]))
+            self.assertEqual(int(row["bytes"]), (self.inputs / row["document_name"]).stat().st_size)
+            self.assertEqual(row["ocr_coverage"], "")
+        for row in parts:
+            output = first.outputs[0]
+            self.assertEqual(row["sha256"], sha256_file(output))
+            self.assertEqual(int(row["bytes"]), output.stat().st_size)
+            self.assertEqual(row["compression_level"], "jpeg_200_75")
+            self.assertEqual(row["ocr_coverage"], "")
+        second_output = self.root / "output-second"
+        second_work = self.root / "work-second"
+        second_output.mkdir()
+        second_work.mkdir()
+        second_config = self.config()
+        second_config.set("paths.output", str(second_output))
+        second_config.set("paths.work", str(second_work))
+        second = Pipeline(second_config).run()
+        self.assertEqual(output_bytes, [path.read_bytes() for path in second.outputs])
+        self.assertEqual(report_bytes, Path(second.csv_report_path).read_bytes())
+
+    def test_42_page_cap_ranges_and_numbering(self) -> None:
+        digital_pdf(self.inputs / "43-pages.pdf", [f"PAGE-{index:03d}" for index in range(1, 44)])
+        report = Pipeline(self.config()).run()
+        self.assertEqual([len(PdfReader(path).pages) for path in report.outputs], [42, 1])
+        self.assertEqual([(part.first, part.last) for part in report.parts], [(1, 42), (43, 43)])
+        observed = []
+        for path in report.outputs:
+            observed.extend(int(page.extract_text().split("PAGE-")[1][:3]) for page in PdfReader(path).pages)
+        self.assertEqual(observed, list(range(1, 44)))
+        for path in report.outputs:
+            self.assertLessEqual(path.stat().st_size, int(19.6 * MB))
+
+    def test_size_cap_forces_adaptive_split(self) -> None:
+        image_pdf(self.inputs / "noise.pdf", [noisy_image(seed, (700, 900)) for seed in range(6)])
+        report = Pipeline(self.config(max_mb=0.25)).run()
+        self.assertGreater(len(report.outputs), 1)
+        self.assertTrue(all(path.stat().st_size <= int(0.25 * MB) for path in report.outputs))
+        self.assertEqual(sum(len(PdfReader(path).pages) for path in report.outputs), 6)
+        self.assertEqual([(part.first, part.last) for part in report.parts][0][0], 1)
+        self.assertEqual(report.parts[-1].last, 6)
+        self.assertTrue(any(part.compression_level != "jpeg_200_75" for part in report.parts))
+        self.assertTrue(report.warnings)
+        self.assertFalse(report.ok)
+
+    def test_ocr_jobs_respect_cgroup_cpu_quota(self) -> None:
+        cgroup = self.root / "cgroup"
+        cgroup.mkdir()
+        (cgroup / "cpu.max").write_text("100000 100000", encoding="ascii")
+        self.assertEqual(effective_ocr_jobs(999, cgroup), 1)
+        (cgroup / "cpu.max").write_text("200000 100000", encoding="ascii")
+        self.assertEqual(effective_ocr_jobs(999, cgroup), 2)
+
+    def test_ladder_steps_down_only_as_far_as_needed(self) -> None:
+        source = self.inputs / "noise.pdf"
+        image_pdf(source, [noisy_image(42)])
+        reader = PdfReader(source)
+        encoded = [_encode_part(reader, 1, 1, level) for level in QUALITY_LADDER[:3]]
+        self.assertGreater(len(encoded[0].data), len(encoded[1].data))
+        self.assertGreater(len(encoded[1].data), len(encoded[2].data))
+        cases = [
+            (len(encoded[0].data), "jpeg_200_75", 0),
+            (len(encoded[0].data) - 1, "jpeg_150_65", 1),
+            (len(encoded[1].data) - 1, "jpeg_120_50", 1),
+        ]
+        for index, (cap, expected, warning_count) in enumerate(cases):
+            with self.subTest(expected=expected):
+                result = split_pdf(source, self.root / f"ladder-{index}", max_size_mb=cap / MB)
+                self.assertEqual(result.parts[0].compression_level, expected)
+                self.assertLessEqual(result.files[0].stat().st_size, cap)
+                self.assertEqual(len(result.warnings), warning_count)
+
+    def test_g4_only_for_eligible_bilevel_pages(self) -> None:
+        source = self.inputs / "text.pdf"
+        image_pdf(source, [text_image()])
+        reader = PdfReader(source)
+        g4 = _encode_part(reader, 1, 1, QUALITY_LADDER[3])
+        self.assertEqual(g4.level, "g4_200")
+        result = split_pdf(source, self.root / "g4", max_size_mb=len(g4.data) / MB)
+        self.assertEqual(result.parts[0].compression_level, "g4_200")
+        self.assertTrue(result.warnings)
+        self.assertFalse(is_g4_eligible(Image.new("RGB", (100, 100), (20, 60, 180))))
+        self.assertFalse(is_g4_eligible(Image.new("L", (100, 100), 160)))
+        self.assertFalse(is_g4_eligible(noisy_image(9, (100, 100))))
+
+    def test_mixed_g4_part_and_compressed_determinism(self) -> None:
+        source = self.inputs / "mixed.pdf"
+        image_pdf(source, [text_image(), noisy_image(77)])
+        reader = PdfReader(source)
+        mixed = _encode_part(reader, 1, 2, QUALITY_LADDER[3])
+        self.assertEqual(mixed.level, "mixed_g4_200_jpeg_120_50")
+        self.assertEqual(mixed.g4_pages, [1])
+        self.assertEqual(mixed.jpeg_pages, [2])
+        first = split_pdf(source, self.root / "mixed-first", max_size_mb=len(mixed.data) / MB)
+        second = split_pdf(source, self.root / "mixed-second", max_size_mb=len(mixed.data) / MB)
+        self.assertEqual(first.parts[0].compression_level, "mixed_g4_200_jpeg_120_50")
+        self.assertEqual(first.files[0].read_bytes(), second.files[0].read_bytes())
+        self.assertTrue(any("out of G4" in warning for warning in first.warnings))
+
+    def test_nothing_fits_fails_visibly_without_parts(self) -> None:
+        source = self.inputs / "noise.pdf"
+        image_pdf(source, [noisy_image(100)])
+        with self.assertRaisesRegex(CompressionLimitError, "No compression level fits page 1"):
+            split_pdf(source, self.root / "impossible", max_size_mb=0.000001)
+        self.assertEqual(list((self.root / "impossible").glob("*.pdf")), [])
+        with self.assertRaisesRegex(ValueError, "between 1 and 42"):
+            split_pdf(source, self.root / "too-many", max_pages=43)
+
+    def test_cli_config_and_unsupported_stages(self) -> None:
+        digital_pdf(self.inputs / "document.pdf", ["PAGE-1"])
+        cfg = self.config()
+        self.assertEqual(cfg.get("split.max_pages_per_file"), 42)
+        self.assertEqual(Config.from_dict({"ocr": {"jobs": 1}}).get("ocr.jobs"), 1)
+        with self.assertRaisesRegex(NotImplementedError, "disable: OCR"):
+            failing = self.config()
+            failing.set("ocr.enabled", True)
+            Pipeline(failing).run()
+        self.assertFalse((self.output / "केस").exists())
+        code = cli_main([
+            str(self.inputs), "-o", str(self.output), "-c", "केस", "--no-ocr",
+            "--set", "pagination.enabled=false", "--quiet",
+        ])
+        self.assertEqual(code, 0)
+        self.assertTrue((self.output / "केस" / "केस_Final.pdf").is_file())
+
+    def test_no_forbidden_engine_dependencies(self) -> None:
+        forbidden = {"fitz", "pymupdf", "ghostscript", "ocrmypdf", "unpaper", "pngquant", "numpy", "pikepdf"}
+        for module in Path("court_ocr").glob("*.py"):
+            tree = ast.parse(module.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    self.assertTrue(all(alias.name.split(".")[0] not in forbidden for alias in node.names))
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    self.assertNotIn(node.module.split(".")[0], forbidden)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,5 +1,17 @@
 # Court PDF workflow prototype
 
+## Stage 1 `court_ocr` package
+
+The `court_ocr` package implements offline merge, adaptive compression/split, and deterministic document/part reporting. It preserves user order and Unicode filenames, enforces 42 pages and 19.6 MiB per part, steps through JPEG 200/75, 150/65, 120/50, then eligible-page-only G4, and fails without publishing partial results when nothing fits. Digital-text pages are not rasterized. `report.csv` records document and part ranges, bytes, SHA-256, compression level, and OCR coverage when available; OCR is blank in Stage 1 because OCR is not run.
+
+From this folder, a Stage 1 CLI run is:
+
+```bash
+python -m court_ocr.cli /path/to/documents -o /path/to/results -c "Case" --no-ocr --set paths.work=/path/to/work
+```
+
+Cover/index, OCR, pagination, seal, and filing approval are not implemented in Stage 1; enabling them raises an explicit error. See `../STAGE1-REPORT.md` for interface differences and test evidence. The legacy `pdf_workflow.split_to_limit` now uses `pypdf`; `pikepdf` remains only for `compact` because `pypdf` cannot reproduce its resource cleanup and object streams.
+
 ## Desktop test app on this computer
 
 Double-click `Start OCR Rebuild.bat` in the parent folder. Select a tool, choose input files, set its options, and choose a new output PDF or split folder. For merge, reorder the inputs with the buttons. After processing, use **Open result** to view the PDF or the split-output folder. Keep the window open until the background job finishes. The elapsed timer shows total running time. Page percentages show how much of the current step has finished, including pages that already have text.

@@ -90,53 +90,52 @@ def split(source: Path, output_dir: Path, pages_per_part: int) -> list[Path]:
 
 
 def split_to_limit(source: Path, output_dir: Path, pages_per_part: int, max_bytes: int, progress=None) -> list[Path]:
-    """Split by measured file size and page count, without changing page images."""
+    """Split by measured pypdf output size and page count, without changing page images."""
     if pages_per_part < 1 or max_bytes < 1:
         raise ValueError('Page and byte limits must be positive')
+    reader = _reader(source)
     output_dir.mkdir(parents=True, exist_ok=True)
     results: list[Path] = []
-    with pikepdf.open(source) as source_pdf:
-        start = 0
-        while start < len(source_pdf.pages):
-            low, high = 1, min(pages_per_part, len(source_pdf.pages) - start)
-            best = 0
-            with tempfile.NamedTemporaryFile(prefix='.size-candidate-', suffix='.pdf', dir=output_dir, delete=False) as file:
-                candidate = Path(file.name)
-            with tempfile.NamedTemporaryFile(prefix='.size-best-', suffix='.pdf', dir=output_dir, delete=False) as file:
-                best_path = Path(file.name)
-            try:
-                while low <= high:
-                    count = (low + high) // 2
-                    with pikepdf.Pdf.new() as part:
-                        part.pages.extend(source_pdf.pages[start:start + count])
-                        part.remove_unreferenced_resources()
-                        part.save(candidate, compress_streams=True,
-                                  recompress_flate=True,
-                                  object_stream_mode=pikepdf.ObjectStreamMode.generate)
-                    if candidate.stat().st_size <= max_bytes:
-                        best = count
-                        os.replace(candidate, best_path)
-                        low = count + 1
-                    else:
-                        candidate.unlink()
-                        high = count - 1
-                if not best:
-                    raise ValueError(f'Page {start + 1} alone exceeds the size limit. Increase the limit or compress that page separately.')
-                destination = output_dir / f'{source.stem}_part_{len(results) + 1:03d}.pdf'
-                if destination.exists():
-                    raise FileExistsError(f'Refusing to overwrite {destination}')
-                if os.name == 'nt':
-                    os.rename(best_path, destination)
+    start = 0
+    while start < len(reader.pages):
+        low, high = 1, min(pages_per_part, len(reader.pages) - start)
+        best = 0
+        with tempfile.NamedTemporaryFile(prefix='.size-candidate-', suffix='.pdf', dir=output_dir, delete=False) as file:
+            candidate = Path(file.name)
+        with tempfile.NamedTemporaryFile(prefix='.size-best-', suffix='.pdf', dir=output_dir, delete=False) as file:
+            best_path = Path(file.name)
+        try:
+            while low <= high:
+                count = (low + high) // 2
+                writer = PdfWriter()
+                for page in reader.pages[start:start + count]:
+                    writer.add_page(page)
+                with candidate.open('wb') as stream:
+                    writer.write(stream)
+                if candidate.stat().st_size <= max_bytes:
+                    best = count
+                    os.replace(candidate, best_path)
+                    low = count + 1
                 else:
-                    os.link(best_path, destination)
-                    best_path.unlink()
-                results.append(destination)
-                start += best
-                if progress:
-                    progress(start, len(source_pdf.pages), f'Created {len(results)} part(s); {start} of {len(source_pdf.pages)} pages assigned')
-            finally:
-                candidate.unlink(missing_ok=True)
-                best_path.unlink(missing_ok=True)
+                    candidate.unlink()
+                    high = count - 1
+            if not best:
+                raise ValueError(f'Page {start + 1} alone exceeds the size limit. Increase the limit or compress that page separately.')
+            destination = output_dir / f'{source.stem}_part_{len(results) + 1:03d}.pdf'
+            if destination.exists():
+                raise FileExistsError(f'Refusing to overwrite {destination}')
+            if os.name == 'nt':
+                os.rename(best_path, destination)
+            else:
+                os.link(best_path, destination)
+                best_path.unlink()
+            results.append(destination)
+            start += best
+            if progress:
+                progress(start, len(reader.pages), f'Created {len(results)} part(s); {start} of {len(reader.pages)} pages assigned')
+        finally:
+            candidate.unlink(missing_ok=True)
+            best_path.unlink(missing_ok=True)
     return results
 
 
