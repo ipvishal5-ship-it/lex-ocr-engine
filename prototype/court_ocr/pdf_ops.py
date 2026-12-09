@@ -10,7 +10,7 @@ import tempfile
 from typing import Callable, Sequence
 import zlib
 
-from PIL import Image, ImageSequence
+from PIL import Image, ImageChops, ImageFilter, ImageSequence
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import (
     BooleanObject,
@@ -22,7 +22,7 @@ from pypdf.generic import (
 )
 import pypdfium2 as pdfium
 
-from .util import MB, apply_template, safe_filename, sha256_file, sorted_naturally
+from .util import MB, apply_template, safe_filename, sha256_file, sorted_naturally, unit_bytes
 
 ProgressFn = Callable[[str], None]
 A4 = (595.2756, 841.8898)
@@ -74,6 +74,11 @@ class PartRecord:
     last: int
     compression_level: str
     warnings: list[str] = field(default_factory=list)
+    g4_pages: list[int] = field(default_factory=list)
+    jpeg_pages: list[int] = field(default_factory=list)
+    digital_pages: list[int] = field(default_factory=list)
+    size_unit: str = "MB"
+    max_bytes: int = 0
 
 
 @dataclass
@@ -147,16 +152,18 @@ def _reader(path: Path) -> PdfReader:
     try:
         reader = PdfReader(str(path), strict=True)
         if reader.is_encrypted:
-            raise ValueError(f"{path.name}: encrypted PDFs are not supported")
+            raise ValueError(
+                f"Cannot read '{path.name}': the PDF is password-protected (encrypted) and must be unlocked first."
+            )
         if not reader.pages:
-            raise ValueError(f"{path.name}: PDF has no pages")
+            raise ValueError(f"Cannot read '{path.name}': the PDF contains 0 pages.")
         return reader
     except ValueError as error:
-        if str(error).startswith(path.name):
+        if str(error).startswith(f"Cannot read '{path.name}':"):
             raise
-        raise ValueError(f"{path.name}: corrupt or unreadable PDF: {error}") from error
+        raise ValueError(f"Cannot read '{path.name}': the PDF is corrupt or unreadable ({error}).") from error
     except Exception as error:
-        raise ValueError(f"{path.name}: corrupt or unreadable PDF: {error}") from error
+        raise ValueError(f"Cannot read '{path.name}': the PDF is corrupt or unreadable ({error}).") from error
 
 
 def is_readable_pdf(path: str | Path) -> tuple[bool, str]:
@@ -279,29 +286,51 @@ def _has_significant_colour(image: Image.Image) -> bool:
     if image.mode not in ("RGB", "RGBA"):
         return False
     rgb = image.convert("RGB")
-    rgb.thumbnail((120, 170), Image.Resampling.BILINEAR)
+    rgb.thumbnail((240, 340), Image.Resampling.NEAREST)
     coloured = 0
     pixels = rgb.tobytes()
     for offset in range(0, len(pixels), 3):
         red, green, blue = pixels[offset], pixels[offset + 1], pixels[offset + 2]
-        if max(red, green, blue) - min(red, green, blue) > 30:
+        if max(red, green, blue) - min(red, green, blue) > 12:
             coloured += 1
-            if coloured >= 25:
+            if coloured >= 10:
                 return True
     return False
 
 
 def is_g4_eligible(image: Image.Image) -> bool:
+    """Strict bilevel-text G4 eligibility rule.
+
+    Rejects:
+      1. Any colour page (stamp/signature/highlight): >= 10 pixels with max(R,G,B)-min(R,G,B) > 12 on 240x340 NEAREST.
+      2. Grey tables / halftones / shading: > 3.5% pixels in [86..205] on 480x680 NEAREST, or > 12% after BoxBlur(1).
+      3. Isolated faint strokes (pencil marks, faint signatures, light gray stamps): > 0.10% pixels in [86..205]
+         after MinFilter(3) (which absorbs 1px anti-aliasing around black text into dark ink, leaving standalone
+         faint strokes exposed).
+      4. Low-contrast or blank/inverted pages: dark [0..85] outside [0.05%, 40%], bright [206..255] < 50%, or p95-p05 < 140.
+    """
     if _has_significant_colour(image):
         return False
     gray = image.convert("L")
-    gray.thumbnail((480, 680), Image.Resampling.BILINEAR)
+    gray.thumbnail((480, 680), Image.Resampling.NEAREST)
     histogram = gray.histogram()
     total = max(1, gray.width * gray.height)
-    dark = sum(histogram[:96]) / total
-    bright = sum(histogram[193:]) / total
-    intermediate = 1.0 - dark - bright
-    if dark < 0.0005 or bright < 0.20 or intermediate > 0.25:
+    dark = sum(histogram[:86]) / total
+    mid_gray = sum(histogram[86:206]) / total
+    bright = sum(histogram[206:]) / total
+    if dark < 0.0005 or dark > 0.40 or bright < 0.50 or mid_gray > 0.035:
+        return False
+
+    # Absorb 2px edge anti-aliasing around dark ink; standalone pencil/faint-sig/grey-table pixels remain in [86..205]
+    dark_far = gray.point(lambda p: 0 if p <= 85 else 255).filter(ImageFilter.MinFilter(5))
+    mid_mask = gray.point(lambda p: 255 if 86 <= p <= 205 else 0)
+    isolated_mid = ImageChops.darker(mid_mask, dark_far).histogram()[255] / total
+    if isolated_mid > 0.0010:
+        return False
+
+    blurred = gray.filter(ImageFilter.BoxBlur(1))
+    b_hist = blurred.histogram()
+    if sum(b_hist[86:206]) / total > 0.12:
         return False
 
     def percentile(fraction: float) -> int:
@@ -426,7 +455,7 @@ def _first_fit(reader: PdfReader, first: int, count: int, max_bytes: int,
 
 
 def split_pdf(doc_path: str | Path, out_dir: str | Path, *, mode: str = "both", max_pages: int = 42,
-              max_size_mb: float = 19.6, keep_bookmark_boundaries: bool = False,
+              max_size_mb: float = 19.6, size_unit: str = "MB", keep_bookmark_boundaries: bool = False,
               name_template: str = "{case}_Part{index:02d}.pdf", case: str = "Case", court: str = "",
               bank: str = "", number: str = "", start_index: int = 1, part_of_total: bool = False,
               progress: ProgressFn | None = None, compress: bool = True) -> SplitResult:
@@ -435,7 +464,8 @@ def split_pdf(doc_path: str | Path, out_dir: str | Path, *, mode: str = "both", 
         raise ValueError("Stage 1 max_pages must be between 1 and 42")
     if not math.isfinite(max_size_mb) or max_size_mb <= 0:
         raise ValueError("A positive, finite max_size_mb is required")
-    max_bytes = int(max_size_mb * MB)
+    unit = str(size_unit or "MB").strip()
+    max_bytes = int(max_size_mb * unit_bytes(unit))
     reader = _reader(source)
     output.mkdir(parents=True, exist_ok=True)
     result = SplitResult(total_pages=len(reader.pages))
@@ -490,7 +520,18 @@ def split_pdf(doc_path: str | Path, out_dir: str | Path, *, mode: str = "both", 
             with destination.open("xb") as stream:
                 stream.write(encoded.data)
             created.append(destination)
-            record = PartRecord(destination, first, last, encoded.level, warnings)
+            record = PartRecord(
+                destination,
+                first,
+                last,
+                encoded.level,
+                warnings,
+                g4_pages=encoded.g4_pages,
+                jpeg_pages=encoded.jpeg_pages,
+                digital_pages=encoded.digital_pages,
+                size_unit=unit,
+                max_bytes=max_bytes,
+            )
             result.parts.append(record)
             result.files.append(destination)
             result.warnings.extend(warnings)
@@ -502,5 +543,5 @@ def split_pdf(doc_path: str | Path, out_dir: str | Path, *, mode: str = "both", 
         for path in created:
             path.unlink(missing_ok=True)
         raise
-    result.detail = f"{len(result.files)} part(s); {result.total_pages} pages; cap {max_bytes} bytes"
+    result.detail = f"{len(result.files)} part(s); {result.total_pages} pages; cap {max_size_mb:g} {unit} ({max_bytes} bytes)"
     return result

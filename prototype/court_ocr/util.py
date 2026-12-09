@@ -6,7 +6,18 @@ import unicodedata
 from pathlib import Path
 from typing import Iterable
 
-MB = 1024 * 1024
+DECIMAL_MB = 1_000_000
+BINARY_MIB = 1024 * 1024
+MB = DECIMAL_MB
+
+
+def unit_bytes(size_unit: str = "MB") -> int:
+    normalized = str(size_unit or "MB").strip()
+    if normalized in ("MB", "MB_decimal"):
+        return DECIMAL_MB
+    if normalized == "MiB":
+        return BINARY_MIB
+    raise ValueError(f"Unsupported size_unit {size_unit!r}; use 'MB' (decimal) or 'MiB' (binary)")
 _INVALID_WIN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED_WIN_NAMES = {
     "CON", "PRN", "AUX", "NUL",

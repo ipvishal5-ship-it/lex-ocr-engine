@@ -25,7 +25,7 @@ from .pdf_ops import (
     merge_files,
     split_pdf,
 )
-from .util import MB, safe_filename, sha256_file
+from .util import MB, safe_filename, sha256_file, unit_bytes
 
 LOGGER = logging.getLogger("court_ocr")
 STEP_ORDER = ("merge", "cover", "ocr", "compress", "paginate", "stamp", "split")
@@ -66,23 +66,42 @@ class PipelineReport:
     def to_csv(self, path: str | Path) -> Path:
         destination = Path(path)
         destination.parent.mkdir(parents=True, exist_ok=True)
+        ocr_status = "not_run"
+        part_levels = list(dict.fromkeys(part.compression_level for part in self.parts))
+        if not part_levels:
+            bundle_level = ""
+        elif len(part_levels) == 1:
+            bundle_level = part_levels[0]
+        else:
+            bundle_level = "mixed: " + ", ".join(part_levels)
+
         with destination.open("w", newline="", encoding="utf-8-sig") as handle:
             writer = csv.writer(handle)
             writer.writerow([
                 "record_type", "document_name", "part_name", "page_start", "page_end", "page_count",
-                "bytes", "sha256", "compression_level", "ocr_pages", "ocr_coverage", "warnings",
+                "bytes", "size_unit", "max_part_bytes", "sha256", "compression_level",
+                "g4_pages", "ocr_pages", "ocr_coverage", "warnings",
             ])
             for document in self.documents:
                 writer.writerow([
                     "document", document.source_name, "", document.first, document.last,
-                    document.last - document.first + 1, document.byte_size, document.sha256,
-                    "source", "", "", "",
+                    document.last - document.first + 1, document.byte_size, "bytes", "", document.sha256,
+                    "source", "", ocr_status, ocr_status, "",
                 ])
             for part in self.parts:
+                g4_list = ",".join(str(p) for p in part.g4_pages)
                 writer.writerow([
                     "part", "", part.path.name, part.first, part.last, part.last - part.first + 1,
-                    part.path.stat().st_size, sha256_file(part.path), part.compression_level,
-                    "", "", " | ".join(part.warnings),
+                    part.path.stat().st_size, part.size_unit, part.max_bytes, sha256_file(part.path),
+                    part.compression_level, g4_list, ocr_status, ocr_status, " | ".join(part.warnings),
+                ])
+            if self.parts:
+                all_g4 = ",".join(str(p) for part in self.parts for p in part.g4_pages)
+                writer.writerow([
+                    "summary", "", f"{len(self.parts)} part(s)", 1, self.parts[-1].last, self.parts[-1].last,
+                    sum(part.path.stat().st_size for part in self.parts), self.parts[0].size_unit,
+                    self.parts[0].max_bytes, "", bundle_level, all_g4, ocr_status, ocr_status,
+                    " | ".join(self.warnings),
                 ])
         self.csv_report_path = str(destination)
         return destination
@@ -197,6 +216,8 @@ class Pipeline:
                 )
                 if not bool(self.cfg.get("split.enabled", True)) and merged.pages > 42:
                     raise ValueError("A single Stage 1 output cannot exceed 42 pages; enable splitting")
+                size_unit = str(self.cfg.get("split.size_unit", self.cfg.get("compress.size_unit", "MB")) or "MB")
+                unit_mult = unit_bytes(size_unit)
                 split_started = time.perf_counter()
                 split = split_pdf(
                     merged.path,
@@ -204,6 +225,7 @@ class Pipeline:
                     mode=str(self.cfg.get("split.mode", "both") or "both"),
                     max_pages=merged.pages if not self.cfg.get("split.enabled", True) else int(self.cfg.get("split.max_pages_per_file", 42)),
                     max_size_mb=float(self.cfg.get("compress.target_size_mb", 19.6) or self.cfg.get("split.max_size_mb", 19.6)),
+                    size_unit=size_unit,
                     keep_bookmark_boundaries=bool(self.cfg.get("split.keep_bookmark_boundaries", False)),
                     name_template=str(self.cfg.get("split.name_template", "{case}_Part{index:02d}.pdf")),
                     case=case,
@@ -231,8 +253,8 @@ class Pipeline:
                     "split",
                     ok=True,
                     path=split.files[0],
-                    before_mb=merged.path.stat().st_size / MB,
-                    after_mb=sum(path.stat().st_size for path in split.files) / MB,
+                    before_mb=merged.path.stat().st_size / unit_mult,
+                    after_mb=sum(path.stat().st_size for path in split.files) / unit_mult,
                     pages=split.total_pages,
                     seconds=split_seconds,
                     detail="; ".join(

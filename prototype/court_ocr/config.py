@@ -28,7 +28,7 @@ DEFAULTS: dict[str, Any] = {
         "oversample_dpi": 300,
         "timeout_minutes": 60,
     },
-    "compress": {"enabled": True, "target_size_mb": 19.6},
+    "compress": {"enabled": True, "target_size_mb": 19.6, "size_unit": "MB"},
     "pagination": {"enabled": False, "format": "{page}", "start_number": 1},
     "stamp": {"enabled": False, "image": "", "pages": "all"},
     "split": {
@@ -36,6 +36,7 @@ DEFAULTS: dict[str, Any] = {
         "mode": "both",
         "max_pages_per_file": 42,
         "max_size_mb": 19.6,
+        "size_unit": "MB",
         "keep_bookmark_boundaries": False,
         "name_template": "{case}_Part{index:02d}.pdf",
     },

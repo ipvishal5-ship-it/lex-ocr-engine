@@ -30,7 +30,7 @@ from court_ocr.pdf_ops import (
     split_pdf,
 )
 from court_ocr.pipeline import Pipeline
-from court_ocr.util import MB, sha256_file
+from court_ocr.util import BINARY_MIB, DECIMAL_MB, MB, unit_bytes, sha256_file
 
 
 def digital_pdf(path: Path, labels: list[str]) -> None:
@@ -130,16 +130,16 @@ class Stage1Tests(unittest.TestCase):
         writer.encrypt("secret")
         with encrypted.open("wb") as stream:
             writer.write(stream)
-        with self.assertRaisesRegex(ValueError, "encrypted PDFs are not supported"):
+        with self.assertRaisesRegex(ValueError, r"encrypted\.pdf.*password-protected \(encrypted\)"):
             merge_files([encrypted], self.root / "encrypted-out.pdf")
         corrupt = self.inputs / "corrupt.pdf"
         corrupt.write_bytes(b"not a pdf")
-        with self.assertRaisesRegex(ValueError, "corrupt or unreadable PDF"):
+        with self.assertRaisesRegex(ValueError, r"corrupt\.pdf.*corrupt or unreadable"):
             merge_files([corrupt], self.root / "corrupt-out.pdf")
         empty = self.inputs / "empty.pdf"
         with empty.open("wb") as stream:
             PdfWriter().write(stream)
-        with self.assertRaisesRegex(ValueError, "PDF has no pages"):
+        with self.assertRaisesRegex(ValueError, r"empty\.pdf.*contains 0 pages"):
             merge_files([empty], self.root / "empty-out.pdf")
 
     def test_pipeline_report_manifest_determinism_and_no_network(self) -> None:
@@ -174,13 +174,13 @@ class Stage1Tests(unittest.TestCase):
         for row in documents:
             self.assertEqual(row["sha256"], sha256_file(self.inputs / row["document_name"]))
             self.assertEqual(int(row["bytes"]), (self.inputs / row["document_name"]).stat().st_size)
-            self.assertEqual(row["ocr_coverage"], "")
+            self.assertEqual(row["ocr_coverage"], "not_run")
         for row in parts:
             output = first.outputs[0]
             self.assertEqual(row["sha256"], sha256_file(output))
             self.assertEqual(int(row["bytes"]), output.stat().st_size)
             self.assertEqual(row["compression_level"], "jpeg_200_75")
-            self.assertEqual(row["ocr_coverage"], "")
+            self.assertEqual(row["ocr_coverage"], "not_run")
         second_output = self.root / "output-second"
         second_work = self.root / "work-second"
         second_output.mkdir()
@@ -256,6 +256,34 @@ class Stage1Tests(unittest.TestCase):
         self.assertFalse(is_g4_eligible(Image.new("L", (100, 100), 160)))
         self.assertFalse(is_g4_eligible(noisy_image(9, (100, 100))))
 
+        # Light stamp (pale blue/pink on white page)
+        light_stamp = text_image().convert("RGB")
+        ImageDraw.Draw(light_stamp).ellipse([360, 520, 520, 680], outline=(215, 225, 245), width=6)
+        self.assertFalse(is_g4_eligible(light_stamp))
+
+        # Pencil marks (thin mid-gray strokes on white text page)
+        pencil = text_image()
+        ImageDraw.Draw(pencil).line([(80, 420), (420, 460), (380, 500)], fill=150, width=5)
+        self.assertFalse(is_g4_eligible(pencil))
+
+        # Faint signature (light gray curved strokes)
+        faint_sig = text_image()
+        ImageDraw.Draw(faint_sig).line([(100, 650), (160, 620), (220, 660), (300, 610)], fill=175, width=4)
+        self.assertFalse(is_g4_eligible(faint_sig))
+
+        # Grey table shading
+        grey_table = text_image()
+        ImageDraw.Draw(grey_table).rectangle([40, 120, 540, 260], fill=195, outline=120, width=3)
+        self.assertFalse(is_g4_eligible(grey_table))
+
+        # Halftone / dithered checkerboard screening
+        halftone = text_image()
+        px = halftone.load()
+        for y in range(200, 440):
+            for x in range(120, 420):
+                px[x, y] = 0 if (x + y) % 2 == 0 else 255
+        self.assertFalse(is_g4_eligible(halftone))
+
     def test_mixed_g4_part_and_compressed_determinism(self) -> None:
         source = self.inputs / "mixed.pdf"
         image_pdf(source, [text_image(), noisy_image(77)])
@@ -295,6 +323,59 @@ class Stage1Tests(unittest.TestCase):
         ])
         self.assertEqual(code, 0)
         self.assertTrue((self.output / "केस" / "केस_Final.pdf").is_file())
+
+    def test_size_unit_decimal_mb_vs_binary_mib_boundary(self) -> None:
+        self.assertEqual(Config().get("split.size_unit"), "MB")
+        self.assertEqual(unit_bytes("MB"), 1_000_000)
+        self.assertEqual(unit_bytes("MiB"), 1_048_576)
+        self.assertEqual(int(19.6 * unit_bytes("MB")), 19_600_000)
+        self.assertEqual(int(19.6 * unit_bytes("MiB")), 20_552_089)
+
+        # Boundary test on a 1-page lossless output sitting strictly between decimal MB and binary MiB
+        src = self.inputs / "boundary.pdf"
+        digital_pdf(src, ["BOUNDARY-TEXT " * 200])
+        serialized_size = len(_encode_part(PdfReader(src), 1, 1, None).data)
+        cap_val = serialized_size / (0.5 * (DECIMAL_MB + BINARY_MIB))
+        self.assertGreater(serialized_size, int(cap_val * DECIMAL_MB))
+        self.assertLessEqual(serialized_size, int(cap_val * BINARY_MIB))
+        with self.assertRaises(CompressionLimitError):
+            split_pdf(src, self.root / "dec-fail", max_size_mb=cap_val, size_unit="MB", compress=False)
+        mib_ok = split_pdf(src, self.root / "mib-ok", max_size_mb=cap_val, size_unit="MiB", compress=False)
+        self.assertEqual(len(mib_ok.files), 1)
+        self.assertEqual(mib_ok.parts[0].size_unit, "MiB")
+
+    def test_report_csv_ocr_not_run_g4_pages_and_mixed_levels(self) -> None:
+        doc_path = self.inputs / "sample.pdf"
+        image_pdf(doc_path, [text_image(), noisy_image(11)])
+        cfg = self.config()
+        report = Pipeline(cfg).run()
+        with Path(report.csv_report_path).open(encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertTrue(rows)
+        for row in rows:
+            self.assertEqual(row["ocr_pages"], "not_run")
+            self.assertEqual(row["ocr_coverage"], "not_run")
+        part_rows = [r for r in rows if r["record_type"] == "part"]
+        self.assertEqual(part_rows[0]["size_unit"], "MB")
+        self.assertEqual(int(part_rows[0]["max_part_bytes"]), 19_600_000)
+
+        # Verify mixed levels across parts show clearly in summary row
+        from court_ocr.pdf_ops import PartRecord
+        p1 = self.root / "p1.pdf"
+        p2 = self.root / "p2.pdf"
+        digital_pdf(p1, ["A"])
+        digital_pdf(p2, ["B"])
+        report.parts = [
+            PartRecord(p1, 1, 1, "jpeg_200_75", [], g4_pages=[], size_unit="MB", max_bytes=19_600_000),
+            PartRecord(p2, 2, 2, "g4_200", [], g4_pages=[2], size_unit="MB", max_bytes=19_600_000),
+        ]
+        mixed_csv = self.root / "mixed_report.csv"
+        report.to_csv(mixed_csv)
+        with mixed_csv.open(encoding="utf-8-sig", newline="") as handle:
+            mrows = list(csv.DictReader(handle))
+        summary = [r for r in mrows if r["record_type"] == "summary"][0]
+        self.assertEqual(summary["compression_level"], "mixed: jpeg_200_75, g4_200")
+        self.assertEqual(summary["g4_pages"], "2")
 
     def test_no_forbidden_engine_dependencies(self) -> None:
         forbidden = {"fitz", "pymupdf", "ghostscript", "ocrmypdf", "unpaper", "pngquant", "numpy", "pikepdf"}
