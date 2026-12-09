@@ -105,6 +105,18 @@ class QualityLevel:
 
 
 @dataclass
+class EncodedPage:
+    """One page encoded at one ladder level; data may be released after packing."""
+    level: str
+    data: bytes | None
+    size: int
+    is_digital: bool
+    use_g4: bool
+    width_pt: float
+    height_pt: float
+
+
+@dataclass
 class EncodedPart:
     data: bytes
     level: str
@@ -277,8 +289,12 @@ def merge_files(files: Sequence[Path], out_path: str | Path, *, create_bookmarks
     return result
 
 
+@staticmethod
 def _has_digital_text(page: object) -> bool:
-    text = page.extract_text() or ""
+    try:
+        text = page.extract_text(extraction_mode="layout") or ""
+    except TypeError:  # older pypdf without extraction_mode
+        text = page.extract_text() or ""
     return len(text.strip()) >= 30
 
 
@@ -399,66 +415,228 @@ def _append_compressed_page(writer: PdfWriter, image: Image.Image, width_pt: flo
     page[NameObject("/Contents")] = writer._add_object(content)
 
 
-def _encode_part(reader: PdfReader, first: int, count: int, level: QualityLevel | None) -> EncodedPart:
+def _encode_single_page(document, reader: PdfReader, index: int, level: QualityLevel | None,
+                        allow_g4: bool) -> EncodedPage:
+    """Render and encode exactly ONE page once for the given ladder level.
+
+    `document` must already be an open pdfium.PdfDocument over reader.stream.
+    For level None the source page object is referenced lazily via data=None with
+    size 0 (real size is measured after the part is serialized).
+    """
+    page_number = index + 1
+    page = reader.pages[index]
+    level_name = level.name if level else "source_lossless"
+    if level is None or _has_digital_text(page):
+        # Digital / lossless copy: pypdf pulls the original page object, so the
+        # encoded payload lives inside the final part; keep data=None and record
+        # the level so packing can distinguish levels.
+        return EncodedPage(level_name, None, 0, True, False, 0.0, 0.0)
+    with closing(document[index]) as source_page, closing(source_page.render(scale=level.dpi / 72)) as bitmap:
+        image = bitmap.to_pil()
+        width_pt, height_pt = source_page.get_size()
+    use_g4 = allow_g4 and level.g4_only and is_g4_eligible(image)
+    encoding_level = level
+    if level.g4_only and not use_g4:
+        # Mixed G4 part keeps ineligible pages at 120/50; re-render once at 120 DPI.
+        encoding_level = QUALITY_LADDER[2]
+        with closing(document[index]) as source_page, closing(source_page.render(scale=encoding_level.dpi / 72)) as bitmap:
+            image = bitmap.to_pil()
+            width_pt, height_pt = source_page.get_size()
     writer = PdfWriter()
-    g4_pages: list[int] = []
-    jpeg_pages: list[int] = []
-    digital_pages: list[int] = []
-    with pdfium.PdfDocument(reader.stream) as document:
-        for index in range(first - 1, first - 1 + count):
-            page_number = index + 1
-            page = reader.pages[index]
-            if level is None or _has_digital_text(page):
-                writer.add_page(page)
-                digital_pages.append(page_number)
-                continue
-            with closing(document[index]) as source_page, closing(source_page.render(scale=level.dpi / 72)) as bitmap:
-                image = bitmap.to_pil()
-                width_pt, height_pt = source_page.get_size()
-            use_g4 = level.g4_only and is_g4_eligible(image)
-            encoding_level = level
-            if level.g4_only and not use_g4:
-                encoding_level = QUALITY_LADDER[2]
-                with closing(document[index]) as source_page, closing(source_page.render(scale=encoding_level.dpi / 72)) as bitmap:
-                    image = bitmap.to_pil()
-                    width_pt, height_pt = source_page.get_size()
-            _append_compressed_page(writer, image, width_pt, height_pt, encoding_level, use_g4)
-            if use_g4:
-                g4_pages.append(page_number)
-            else:
-                jpeg_pages.append(page_number)
+    _append_compressed_page(writer, image, width_pt, height_pt, encoding_level, use_g4)
     writer.add_metadata({"/Producer": "ocr-rebuild-stage1"})
     buffer = io.BytesIO()
     writer.write(buffer)
-    if level is None:
-        name = "source_lossless"
-    elif not level.g4_only:
-        name = level.name
-    elif digital_pages or jpeg_pages:
-        name = "mixed_g4_200_jpeg_120_50"
-    else:
-        name = "g4_200"
-    return EncodedPart(buffer.getvalue(), name, g4_pages, jpeg_pages, digital_pages)
+    data = buffer.getvalue()
+    actual_level = ("g4_200" if use_g4 else (encoding_level.name if level.g4_only else level_name))
+    return EncodedPage(actual_level, data, len(data), False, use_g4, width_pt, height_pt)
 
 
-def _first_fit(reader: PdfReader, first: int, count: int, max_bytes: int,
-               compress: bool) -> tuple[EncodedPart | None, list[tuple[str, int]]]:
-    attempts: list[tuple[str, int]] = []
-    levels = QUALITY_LADDER if compress else (None,)
-    for level in levels:
-        encoded = _encode_part(reader, first, count, level)
-        name = level.name if level else "source_lossless"
-        attempts.append((name, len(encoded.data)))
-        if len(encoded.data) <= max_bytes:
-            return encoded, attempts
-    return None, attempts
+class _PageEncodeCache:
+    """Encode each page ONCE per ladder level and remember its encoded size.
+
+    Search probes ask "how big is pages first..first+count at level L?" and get an
+    answer by summing cached per-page sizes; no page is ever re-rendered inside a
+    probe. Only the finally selected pages are materialised into a real part and
+    the real part size is verified afterwards.
+    """
+
+    def __init__(self, reader: PdfReader, allow_g4: bool, compress: bool):
+        self.reader = reader
+        self.allow_g4 = allow_g4
+        self.compress = compress
+        self._sizes: dict[tuple[int, int], int] = {}      # (page_index, level_index) -> encoded size
+        self._pages: dict[tuple[int, int], EncodedPage] = {}  # compressed pages, materialised once
+        self._digital_overhead: dict[int, int] = {}      # page_index -> serialized copy size
+        self._last_attempts: list[tuple[str, int]] = []
+        self.document: pdfium.PdfDocument | None = None
+        self._document_source: int | None = None  # id() of reader.stream while open
+
+    def _ensure_document(self) -> pdfium.PdfDocument:
+        key = id(self.reader.stream)
+        if self.document is None or self._document_source != key:
+            if self.document is not None:
+                self.document.close()
+            self.document = pdfium.PdfDocument(self.reader.stream)
+            self._document_source = key
+        return self.document
+
+    def close(self) -> None:
+        if self.document is not None:
+            self.document.close()
+            self.document = None
+            self._document_source = None
+        # Release the pypdf reader too so we never hold the merged source file
+        # open longer than needed (streaming: do not pin a 900+ MB file).
+        try:
+            stream = getattr(self.reader, "stream", None)
+            if stream is not None and hasattr(stream, "close"):
+                stream.close()
+        except Exception:
+            pass
+
+    def _levels(self) -> tuple[QualityLevel | None, ...]:
+        return QUALITY_LADDER if self.compress else (None,)
+
+    def digital_page_overhead(self, index: int) -> int:
+        """Serialized size of copying page `index` losslessly (cached once).
+
+        Used as the per-page estimate for digital-text / lossless pages in
+        packing probes; the real serialized part is always verified after
+        packing, so an inaccurate estimate fails visibly instead of silently
+        producing an oversized part.
+        """
+        if index not in self._digital_overhead:
+            writer = PdfWriter()
+            writer.add_page(self.reader.pages[index])
+            writer.add_metadata({"/Producer": "ocr-rebuild-stage1"})
+            buffer = io.BytesIO()
+            writer.write(buffer)
+            self._digital_overhead[index] = len(buffer.getvalue())
+        return self._digital_overhead[index]
+
+    def page_size(self, index: int, level_index: int) -> int:
+        """Encoded size of page `index` (0-based) at ladder position `level_index`.
+
+        Encodes each page ONCE per ladder level; later probes read the cache and
+        never re-render. Digital-text pages are estimated with the cached
+        lossless copy size for every level.
+        """
+        key = (index, level_index)
+        if key in self._sizes:
+            return self._sizes[key]
+        level = self._levels()[level_index]
+        page = self.reader.pages[index]
+        if level is None or _has_digital_text(page):
+            size = self.digital_page_overhead(index)
+            self._sizes[key] = size
+            return size
+        encoded = _encode_single_page(self._ensure_document(), self.reader, index, level, self.allow_g4)
+        self._pages[key] = encoded
+        self._sizes[key] = encoded.size
+        return encoded.size
+
+    def attempt(self, first: int, count: int, max_bytes: int) -> tuple[str | None, int, list[int]]:
+        """Probe (first, count) at each ladder level from cached per-page sizes.
+
+        Returns (chosen_level_name | None, estimated_total_bytes, level_indices).
+        Never re-renders: every call after the first for a given (page, level)
+        reads the cached size. The caller materializes the chosen level and
+        verifies the REAL serialized part size.
+        """
+        attempts: list[tuple[str, int]] = []
+        self._last_attempts = attempts
+        for level_index, level in enumerate(self._levels()):
+            name = level.name if level else "source_lossless"
+            total = sum(self.page_size(first - 1 + offset, level_index) for offset in range(count))
+            attempts.append((name, total))
+            if total <= max_bytes:
+                return name, total, [level_index] * count
+        return None, 0, []
+
+    def materialize(self, first: int, count: int, level_index: int) -> EncodedPart:
+        """Assemble the real part for (first, count) at the chosen ladder level.
+
+        Pages already encoded at this level are copied byte-for-byte from the
+        cache; lossless (digital) pages are added directly from the source reader.
+        The caller then verifies the serialized size.
+        """
+        level = self._levels()[level_index]
+        g4_pages: list[int] = []
+        jpeg_pages: list[int] = []
+        digital_pages: list[int] = []
+        # Single-page fast path: the cached encoding IS a complete valid PDF
+        # part, so reuse its bytes exactly (probe estimate then matches the
+        # real part byte-for-byte).
+        if count == 1:
+            index = first - 1
+            cached = self._pages.get((index, level_index))
+            page_number = first
+            if cached is not None and cached.data is not None:
+                if cached.use_g4:
+                    g4_pages.append(page_number)
+                else:
+                    jpeg_pages.append(page_number)
+                name = "g4_200" if cached.use_g4 else (level.name if level and level.g4_only and not cached.use_g4 else (level.name if level else "source_lossless"))
+                if level and level.g4_only and jpeg_pages:
+                    name = "mixed_g4_200_jpeg_120_50"
+                return EncodedPart(cached.data, name, g4_pages, jpeg_pages, digital_pages)
+        writer = PdfWriter()
+        for offset in range(count):
+            index = first - 1 + offset
+            page_number = index + 1
+            cached = self._pages.get((index, level_index))
+            if cached is not None and cached.data is not None:
+                page_writer = PdfReader(io.BytesIO(cached.data))
+                writer.add_page(page_writer.pages[0])
+                if cached.use_g4:
+                    g4_pages.append(page_number)
+                else:
+                    jpeg_pages.append(page_number)
+                continue
+            # Lossless / digital page (level None or digital text) — copy directly.
+            writer.add_page(self.reader.pages[index])
+            digital_pages.append(page_number)
+        writer.add_metadata({"/Producer": "ocr-rebuild-stage1"})
+        buffer = io.BytesIO()
+        writer.write(buffer)
+        if level is None:
+            name = "source_lossless"
+        elif not level.g4_only:
+            name = level.name
+        elif digital_pages or jpeg_pages:
+            name = "mixed_g4_200_jpeg_120_50"
+        else:
+            name = "g4_200"
+        return EncodedPart(buffer.getvalue(), name, g4_pages, jpeg_pages, digital_pages)
+
+
+    def release(self, first: int, count: int) -> None:
+        """Drop cached encodings for consumed pages to bound memory use."""
+        for offset in range(count):
+            index = first - 1 + offset
+            for key in [k for k in self._pages if k[0] == index]:
+                self._pages.pop(key, None)
+            self._sizes = {k: v for k, v in self._sizes.items() if k[0] != index}
+            self._digital_overhead.pop(index, None)
+
+
+def _verify_part_size(data: bytes, max_bytes: int, level_name: str, attempts: list[tuple[str, int]]) -> None:
+    """Gate the REAL serialized part size; raise if it exceeds the cap."""
+    if len(data) > max_bytes:
+        detail = ", ".join(f"{name}={size} bytes" for name, size in attempts)
+        raise CompressionLimitError(
+            f"Packed part at {level_name} serialized to {len(data)} bytes, exceeding {max_bytes} bytes "
+            f"(probe estimate: {detail})"
+        )
 
 
 def split_pdf(doc_path: str | Path, out_dir: str | Path, *, mode: str = "both", max_pages: int = 42,
               max_size_mb: float = 19.6, size_unit: str = "MB", keep_bookmark_boundaries: bool = False,
               name_template: str = "{case}_Part{index:02d}.pdf", case: str = "Case", court: str = "",
               bank: str = "", number: str = "", start_index: int = 1, part_of_total: bool = False,
-              progress: ProgressFn | None = None, compress: bool = True) -> SplitResult:
+              progress: ProgressFn | None = None, compress: bool = True,
+              allow_bilevel_g4: bool = False) -> SplitResult:
     source, output = Path(doc_path), Path(out_dir)
     if not 1 <= max_pages <= 42:
         raise ValueError("Stage 1 max_pages must be between 1 and 42")
@@ -471,7 +649,8 @@ def split_pdf(doc_path: str | Path, out_dir: str | Path, *, mode: str = "both", 
     result = SplitResult(total_pages=len(reader.pages))
     if keep_bookmark_boundaries:
         result.warnings.append("Stage 1 does not preserve bookmark boundaries when splitting")
-    cache: dict[tuple[int, int], tuple[EncodedPart | None, list[tuple[str, int]]]] = {}
+    allow_g4 = bool(allow_bilevel_g4)
+    cache = _PageEncodeCache(reader, allow_g4, compress)
     created: list[Path] = []
     first = 1
     index = start_index
@@ -479,25 +658,40 @@ def split_pdf(doc_path: str | Path, out_dir: str | Path, *, mode: str = "both", 
         while first <= result.total_pages:
             maximum = min(max_pages, result.total_pages - first + 1)
             low, high = 1, maximum
-            best: tuple[int, EncodedPart] | None = None
+            best: tuple[int, int] | None = None  # (count, level_index)
             while low <= high:
                 count = (low + high) // 2
-                key = (first, count)
-                if key not in cache:
-                    cache[key] = _first_fit(reader, first, count, max_bytes, compress)
-                encoded, _ = cache[key]
-                if encoded is None:
+                level_name, _total, level_indices = cache.attempt(first, count, max_bytes)
+                if level_name is None:
                     high = count - 1
                 else:
-                    best = count, encoded
+                    best = count, level_indices[0]
                     low = count + 1
             if best is None:
-                _, attempts = cache[(first, 1)]
-                detail = ", ".join(f"{name}={size} bytes" for name, size in attempts)
-                raise CompressionLimitError(
-                    f"No compression level fits page {first} within {max_bytes} bytes; attempted: {detail}"
-                )
-            count, encoded = best
+                # No level fit by size-sum probing. Verify with REAL one-page
+                # serializations level-by-level before giving up (single-page
+                # documents may still fit losslessly).
+                fit_level: int | None = None
+                attempts_real: list[tuple[str, int]] = []
+                for level_index, level in enumerate(cache._levels()):
+                    name = level.name if level else "source_lossless"
+                    encoded = cache.materialize(first, 1, level_index)
+                    attempts_real.append((name, len(encoded.data)))
+                    if len(encoded.data) <= max_bytes:
+                        fit_level = level_index
+                        break
+                if fit_level is None:
+                    detail = ", ".join(f"{name}={size} bytes" for name, size in attempts_real)
+                    raise CompressionLimitError(
+                        f"No compression level fits page {first} within {max_bytes} bytes; attempted: {detail}"
+                    )
+                best = (1, fit_level)
+            count, level_index = best
+            encoded = cache.materialize(first, count, level_index)
+            # Verify the REAL serialized part size against the cap.
+            probe_attempts = list(cache._last_attempts) or [(encoded.level, len(encoded.data))]
+            _verify_part_size(encoded.data, max_bytes, encoded.level, probe_attempts)
+            cache.release(first, count)
             last = first + count - 1
             filename = safe_filename(apply_template(
                 name_template, case=case, court=court, bank=bank, number=number,
@@ -543,5 +737,7 @@ def split_pdf(doc_path: str | Path, out_dir: str | Path, *, mode: str = "both", 
         for path in created:
             path.unlink(missing_ok=True)
         raise
+    finally:
+        cache.close()
     result.detail = f"{len(result.files)} part(s); {result.total_pages} pages; cap {max_size_mb:g} {unit} ({max_bytes} bytes)"
     return result

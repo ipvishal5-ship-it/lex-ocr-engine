@@ -108,11 +108,30 @@ class PipelineReport:
 
     def to_manifest(self, path: str | Path) -> Path:
         destination = Path(path)
+        warnings = list(self.warnings)
+        # Mixed-quality visibility for the lawyer: record both parts that fell
+        # back BELOW the top ladder level and parts mixing levels within a part
+        # (G4 + JPEG 120/50).
+        part_levels = [part.compression_level for part in self.parts]
+        top_level = "jpeg_200_75"
+        mixed_across = [level for level in dict.fromkeys(part_levels) if level != top_level]
+        if mixed_across:
+            warnings.append(
+                "Mixed output quality: parts use " + ", ".join(sorted(set(part_levels))) +
+                "; top-level " + top_level + " was not achievable within the size cap"
+            )
+        mixed_within = [
+            part.path.name for part in self.parts if part.compression_level == "mixed_g4_200_jpeg_120_50"
+        ]
+        if mixed_within:
+            warnings.append(
+                "Parts mix G4 and JPEG 120/50 within one file: " + ", ".join(mixed_within)
+            )
         payload = {
             "ok": bool(self.ok),
             "engine_version": __version__,
             "index_pages": 0,
-            "warnings": list(self.warnings),
+            "warnings": warnings,
             "outputs": [str(output) for output in self.outputs if output.exists()],
             "csv_report_path": self.csv_report_path,
             "steps": [
@@ -234,6 +253,7 @@ class Pipeline:
                     number=str(self.cfg.get("case.case_number", "") or ""),
                     progress=self.progress,
                     compress=bool(self.cfg.get("compress.enabled", True)),
+                    allow_bilevel_g4=bool(self.cfg.get("compress.allow_bilevel_g4", False)),
                 )
                 split_seconds = time.perf_counter() - split_started
                 if not bool(self.cfg.get("split.enabled", True)) and len(split.files) != 1:

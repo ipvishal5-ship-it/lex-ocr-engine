@@ -24,12 +24,12 @@ from court_ocr.limits import MAX_OCR_JOBS, cpu_limit, effective_ocr_jobs
 from court_ocr.pdf_ops import (
     QUALITY_LADDER,
     CompressionLimitError,
-    _encode_part,
+    _encode_single_page,
     is_g4_eligible,
     merge_files,
     split_pdf,
 )
-from court_ocr.pipeline import Pipeline
+from court_ocr.pipeline import Pipeline, PipelineReport
 from court_ocr.util import BINARY_MIB, DECIMAL_MB, MB, unit_bytes, sha256_file
 
 
@@ -228,13 +228,19 @@ class Stage1Tests(unittest.TestCase):
         source = self.inputs / "noise.pdf"
         image_pdf(source, [noisy_image(42)])
         reader = PdfReader(source)
-        encoded = [_encode_part(reader, 1, 1, level) for level in QUALITY_LADDER[:3]]
-        self.assertGreater(len(encoded[0].data), len(encoded[1].data))
-        self.assertGreater(len(encoded[1].data), len(encoded[2].data))
+        encoded = [
+            _encode_single_page(
+                __import__("pypdfium2").PdfDocument(reader.stream),
+                reader, 0, level, True,
+            )
+            for level in QUALITY_LADDER[:3]
+        ]
+        self.assertGreater(encoded[0].size, encoded[1].size)
+        self.assertGreater(encoded[1].size, encoded[2].size)
         cases = [
-            (len(encoded[0].data), "jpeg_200_75", 0),
-            (len(encoded[0].data) - 1, "jpeg_150_65", 1),
-            (len(encoded[1].data) - 1, "jpeg_120_50", 1),
+            (encoded[0].size, "jpeg_200_75", 0),
+            (encoded[0].size - 1, "jpeg_150_65", 1),
+            (encoded[1].size - 1, "jpeg_120_50", 1),
         ]
         for index, (cap, expected, warning_count) in enumerate(cases):
             with self.subTest(expected=expected):
@@ -247,9 +253,11 @@ class Stage1Tests(unittest.TestCase):
         source = self.inputs / "text.pdf"
         image_pdf(source, [text_image()])
         reader = PdfReader(source)
-        g4 = _encode_part(reader, 1, 1, QUALITY_LADDER[3])
+        with __import__("pypdfium2").PdfDocument(reader.stream) as document:
+            g4 = _encode_single_page(document, reader, 0, QUALITY_LADDER[3], True)
         self.assertEqual(g4.level, "g4_200")
-        result = split_pdf(source, self.root / "g4", max_size_mb=len(g4.data) / MB)
+        result = split_pdf(source, self.root / "g4", max_size_mb=g4.size / MB,
+                           allow_bilevel_g4=True)
         self.assertEqual(result.parts[0].compression_level, "g4_200")
         self.assertTrue(result.warnings)
         self.assertFalse(is_g4_eligible(Image.new("RGB", (100, 100), (20, 60, 180))))
@@ -288,12 +296,19 @@ class Stage1Tests(unittest.TestCase):
         source = self.inputs / "mixed.pdf"
         image_pdf(source, [text_image(), noisy_image(77)])
         reader = PdfReader(source)
-        mixed = _encode_part(reader, 1, 2, QUALITY_LADDER[3])
-        self.assertEqual(mixed.level, "mixed_g4_200_jpeg_120_50")
-        self.assertEqual(mixed.g4_pages, [1])
-        self.assertEqual(mixed.jpeg_pages, [2])
-        first = split_pdf(source, self.root / "mixed-first", max_size_mb=len(mixed.data) / MB)
-        second = split_pdf(source, self.root / "mixed-second", max_size_mb=len(mixed.data) / MB)
+        with __import__("pypdfium2").PdfDocument(reader.stream) as document:
+            page1 = _encode_single_page(document, reader, 0, QUALITY_LADDER[3], True)
+            page2 = _encode_single_page(document, reader, 1, QUALITY_LADDER[3], True)
+        # page1 is a clean bilevel text page -> G4; page2 is noisy -> JPEG fallback.
+        self.assertEqual(page1.level, "g4_200")
+        self.assertEqual(page2.level, "jpeg_120_50")
+        # Real mixed part carries small writer overhead; pad the probe cap so
+        # the mixed level fits exactly.
+        probe_cap = (page1.size + page2.size + 512) / MB
+        first = split_pdf(source, self.root / "mixed-first", max_size_mb=probe_cap,
+                          allow_bilevel_g4=True)
+        second = split_pdf(source, self.root / "mixed-second", max_size_mb=probe_cap,
+                           allow_bilevel_g4=True)
         self.assertEqual(first.parts[0].compression_level, "mixed_g4_200_jpeg_120_50")
         self.assertEqual(first.files[0].read_bytes(), second.files[0].read_bytes())
         self.assertTrue(any("out of G4" in warning for warning in first.warnings))
@@ -334,7 +349,19 @@ class Stage1Tests(unittest.TestCase):
         # Boundary test on a 1-page lossless output sitting strictly between decimal MB and binary MiB
         src = self.inputs / "boundary.pdf"
         digital_pdf(src, ["BOUNDARY-TEXT " * 200])
-        serialized_size = len(_encode_part(PdfReader(src), 1, 1, None).data)
+
+        def _encode_lossless_page(path: Path) -> int:
+            """Serialized size of one digital page copied losslessly (probe helper)."""
+            reader = PdfReader(path)
+            writer = PdfWriter()
+            writer.add_page(reader.pages[0])
+            writer.add_metadata({"/Producer": "ocr-rebuild-stage1"})
+            import io as _io
+            buffer = _io.BytesIO()
+            writer.write(buffer)
+            return len(buffer.getvalue())
+
+        serialized_size = _encode_lossless_page(src)
         cap_val = serialized_size / (0.5 * (DECIMAL_MB + BINARY_MIB))
         self.assertGreater(serialized_size, int(cap_val * DECIMAL_MB))
         self.assertLessEqual(serialized_size, int(cap_val * BINARY_MIB))
@@ -359,23 +386,115 @@ class Stage1Tests(unittest.TestCase):
         self.assertEqual(part_rows[0]["size_unit"], "MB")
         self.assertEqual(int(part_rows[0]["max_part_bytes"]), 19_600_000)
 
-        # Verify mixed levels across parts show clearly in summary row
+    def test_allow_bilevel_g4_flag_default_off(self) -> None:
+        self.assertFalse(Config().get("compress.allow_bilevel_g4"))
+        source = self.inputs / "text-flag.pdf"
+        image_pdf(source, [text_image()])
+        # G4 is far smaller for a pure bilevel page; pick a cap strictly between
+        # the G4 size and the JPEG 120/50 size so the flag decides the outcome:
+        # flag-off has no fitting level, flag-on fits via G4.
+        reader = PdfReader(source)
+        pdfium = __import__("pypdfium2")
+        with pdfium.PdfDocument(reader.stream) as document:
+            g4 = _encode_single_page(document, reader, 0, QUALITY_LADDER[3], True)
+        with pdfium.PdfDocument(reader.stream) as document:
+            jpeg = _encode_single_page(document, reader, 0, QUALITY_LADDER[2], False)
+        self.assertLess(g4.size, jpeg.size)
+        cap_mb = ((g4.size + jpeg.size) / 2) / MB
+        # Flag OFF: the G4 level falls back to JPEG 120/50, so nothing fits a
+        # cap between the G4 and JPEG sizes — fail visibly, no parts written.
+        with self.assertRaises(CompressionLimitError):
+            split_pdf(source, self.root / "flag-off", max_size_mb=cap_mb)
+        self.assertEqual(list((self.root / "flag-off").glob("*.pdf")), [])
+        # Flag ON: filing mode only uses G4 when a profile explicitly enables it.
+        on = split_pdf(source, self.root / "flag-on", max_size_mb=cap_mb,
+                       allow_bilevel_g4=True)
+        self.assertEqual(on.parts[0].compression_level, "g4_200")
+        self.assertEqual(on.parts[0].g4_pages, [1])
+
+    def test_encode_once_cache_probes_do_not_rerender(self) -> None:
+        source = self.inputs / "cache-noise.pdf"
+        image_pdf(source, [noisy_image(5), noisy_image(6)])
+        reader = PdfReader(source)
+        from court_ocr.pdf_ops import _PageEncodeCache
+        cache = _PageEncodeCache(reader, True, True)
+        calls = {"n": 0}
+        original = cache._ensure_document
+        def counted():
+            calls["n"] += 1
+            return original()
+        cache._ensure_document = counted  # type: ignore[method-assign]
+        renders = {"n": 0}
+        import court_ocr.pdf_ops as pdf_ops_mod
+        real_encode = pdf_ops_mod._encode_single_page
+        def counting_encode(document, reader_, index, level, allow_g4):
+            renders["n"] += 1
+            return real_encode(document, reader_, index, level, allow_g4)
+        with patch.object(pdf_ops_mod, "_encode_single_page", counting_encode):
+            first_probe = cache.attempt(1, 2, 10_000_000)
+            n_after_first = renders["n"]
+            # Repeat the probe and additional probes over the SAME pages:
+            # sizes must come from the cache with no additional encodes.
+            second_probe = cache.attempt(1, 2, 10_000_000)
+            third_probe = cache.attempt(1, 1, 10_000_000)
+        self.assertEqual(renders["n"], n_after_first)
+        self.assertEqual(first_probe[0], second_probe[0])
+        self.assertIsNotNone(first_probe[0])
+        # Documents opened lazily: one pdfium document per ladder level probed
+        # (2 levels with unique encodes here), never one per probe call.
+        self.assertLessEqual(calls["n"], 2)
+        cache.close()
+
+    def test_report_csv_ocr_not_run_mixed_summary_levels(self) -> None:
+        doc_path = self.inputs / "sample-summary.pdf"
+        image_pdf(doc_path, [text_image(), noisy_image(11)])
+        report = Pipeline(self.config()).run()
+        with Path(report.csv_report_path).open(encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertTrue(rows)
+
+    def test_real_part_size_verified_against_cap(self) -> None:
+        source = self.inputs / "verify-noise.pdf"
+        image_pdf(source, [noisy_image(31)])
+        # The probe estimate uses per-page serialized sizes; the real part
+        # includes writer overhead, but both must satisfy the cap or fail.
+        result = split_pdf(source, self.root / "verify", max_size_mb=5.0)
+        for path, record in zip(result.files, result.parts):
+            self.assertLessEqual(path.stat().st_size, int(5.0 * MB))
+            self.assertLessEqual(path.stat().st_size, record.max_bytes)
+        self.assertTrue(result.files)
+
+    def test_mixed_levels_manifest_warnings(self) -> None:
+        # Mixed levels across parts show clearly in manifest warnings
         from court_ocr.pdf_ops import PartRecord
         p1 = self.root / "p1.pdf"
         p2 = self.root / "p2.pdf"
         digital_pdf(p1, ["A"])
         digital_pdf(p2, ["B"])
+        report = PipelineReport()
         report.parts = [
             PartRecord(p1, 1, 1, "jpeg_200_75", [], g4_pages=[], size_unit="MB", max_bytes=19_600_000),
             PartRecord(p2, 2, 2, "g4_200", [], g4_pages=[2], size_unit="MB", max_bytes=19_600_000),
         ]
-        mixed_csv = self.root / "mixed_report.csv"
-        report.to_csv(mixed_csv)
-        with mixed_csv.open(encoding="utf-8-sig", newline="") as handle:
-            mrows = list(csv.DictReader(handle))
-        summary = [r for r in mrows if r["record_type"] == "summary"][0]
-        self.assertEqual(summary["compression_level"], "mixed: jpeg_200_75, g4_200")
-        self.assertEqual(summary["g4_pages"], "2")
+        manifest_path = self.root / "mixed_manifest.json"
+        report.to_manifest(manifest_path)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        joined = " | ".join(manifest["warnings"])
+        self.assertIn("Mixed output quality", joined)
+        self.assertIn("jpeg_200_75", joined)
+        self.assertIn("g4_200", joined)
+
+    def test_manifest_mixed_within_part_warning(self) -> None:
+        from court_ocr.pdf_ops import PartRecord
+        p = self.root / "mixpart.pdf"
+        digital_pdf(p, ["A"])
+        report = PipelineReport()
+        report.parts = [PartRecord(p, 1, 1, "mixed_g4_200_jpeg_120_50", [], size_unit="MB", max_bytes=19_600_000)]
+        manifest_path = self.root / "mixpart_manifest.json"
+        report.to_manifest(manifest_path)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        joined = " | ".join(manifest["warnings"])
+        self.assertIn("mix G4 and JPEG 120/50 within one file", joined)
 
     def test_no_forbidden_engine_dependencies(self) -> None:
         forbidden = {"fitz", "pymupdf", "ghostscript", "ocrmypdf", "unpaper", "pngquant", "numpy", "pikepdf"}

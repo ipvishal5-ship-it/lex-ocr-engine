@@ -28,7 +28,18 @@ DEFAULTS: dict[str, Any] = {
         "oversample_dpi": 300,
         "timeout_minutes": 60,
     },
-    "compress": {"enabled": True, "target_size_mb": 19.6, "size_unit": "MB"},
+    "compress": {
+        "enabled": True,
+        "target_size_mb": 19.6,
+        "size_unit": "MB",
+        # G4 (bilevel CCITT) encoding for eligible pages. Default FALSE: filing
+        # mode never bilevel-thresholds pages unless a court profile explicitly
+        # enables it. Thresholds were calibrated on SYNTHETIC pages only; real
+        # scans may behave differently. Real scans show mid-gray noise, hologram
+        # pen strokes and slightly tinted paper that the synthetic calibration
+        # set does not reproduce, so treat real-scan eligibility as UNVERIFIED.
+        "allow_bilevel_g4": False,
+    },
     "pagination": {"enabled": False, "format": "{page}", "start_number": 1},
     "stamp": {"enabled": False, "image": "", "pages": "all"},
     "split": {

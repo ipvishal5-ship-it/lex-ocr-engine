@@ -1,0 +1,63 @@
+{
+  "note": "Stage 1b benchmark evidence. Two campaign runs on the same machine: (A) full 8-CPU, gray+colour x2; (B) CPU affinity restricted to 2 CPUs, gray+colour x1. Synthetic 278-page sets from docs/spikes/scripts/spike_b_v2.py (gray 917.79 MB / colour 918.55 MB, unique 300-DPI pages). Stage 1 = merge + adaptive ladder split only; OCR not run. report.ok is False because parts fell back to jpeg_150_65 (visible fallback warnings), which is expected behaviour, not a failure.",
+  "environment": {
+    "os": "Windows-10-10.0.26300-SP0",
+    "python": "3.11.9",
+    "logical_cpus": 8,
+    "campaign_A_affinity_cpus": null,
+    "campaign_B_affinity_cpus": 2
+  },
+  "campaign_A_full_cpu_runs": [
+    {
+      "case": "gray", "run": 1, "elapsed_s": 124.599,
+      "stage_seconds": {"merge": 9.398, "split": 107.841},
+      "parts": 7, "total_pages": 278, "max_part_mb": 16.417,
+      "all_parts_under_cap": true, "levels": ["jpeg_150_65", "jpeg_200_75"],
+      "ok": false, "peak_tree_rss_mb": 1851.73
+    },
+    {
+      "case": "gray", "run": 2, "elapsed_s": 85.7,
+      "stage_seconds": {"merge": 4.369, "split": 73.442},
+      "parts": 7, "total_pages": 278, "max_part_mb": 16.417,
+      "all_parts_under_cap": true, "levels": ["jpeg_150_65", "jpeg_200_75"],
+      "ok": false, "peak_tree_rss_mb": 1853.25
+    },
+    {
+      "case": "colour", "run": 1, "elapsed_s": 93.275,
+      "stage_seconds": {"merge": 9.156, "split": 76.307},
+      "parts": 7, "total_pages": 278, "max_part_mb": 16.423,
+      "all_parts_under_cap": true, "levels": ["jpeg_150_65", "jpeg_200_75"],
+      "ok": false, "peak_tree_rss_mb": 1481.66
+    },
+    {
+      "case": "colour", "run": 2, "elapsed_s": 77.207,
+      "stage_seconds": {"merge": 6.889, "split": 62.719},
+      "parts": 7, "total_pages": 278, "max_part_mb": 16.423,
+      "all_parts_under_cap": true, "levels": ["jpeg_150_65", "jpeg_200_75"],
+      "ok": false, "peak_tree_rss_mb": 1854.53
+    }
+  ],
+  "campaign_B_two_cpu_runs": [
+    {
+      "case": "gray", "run": 1, "elapsed_s": 83.453,
+      "stage_seconds": {"merge": 10.739, "split": 65.659},
+      "parts": 7, "total_pages": 278, "max_part_mb": 16.417,
+      "all_parts_under_cap": true, "levels": ["jpeg_150_65", "jpeg_200_75"],
+      "ok": false, "peak_tree_rss_mb": 1848.91
+    },
+    {
+      "case": "colour", "run": 1, "elapsed_s": 90.085,
+      "stage_seconds": {"merge": 8.745, "split": 70.23},
+      "parts": 7, "total_pages": 278, "max_part_mb": 16.423,
+      "all_parts_under_cap": true, "levels": ["jpeg_150_65", "jpeg_200_75"],
+      "ok": false, "peak_tree_rss_mb": 1851.51
+    }
+  ],
+  "why_gray_vs_colour": "In this Stage 1b (compression/split only) the colour set was NOT consistently faster: campaign A run 1 gray 124.6 s vs colour 93.3 s, but run 2 gray 85.7 s vs colour 77.2 s, and campaign B gray 83.5 s vs colour 90.1 s (colour slower). The spread is dominated by first-run cold file-cache and disk reads of a ~918 MB source, not by codec work: every scanned page of both sets renders through the same pdfium->Pillow JPEG path, and the only difference is 14 RGB stamp pages whose extra colour conversion is a few seconds. The earlier spike's 'gray slower than colour' impression came from matched deskew runs, where gray JPEG deskew (102.5 s) vs colour JPEG deskew (273.4 s) differed because the colour deskew path resampled RGB pages; Stage 1b has no deskew, so no such gap exists.",
+  "two_cpu_result": "Restricting affinity to 2 CPUs did NOT push runtime toward the 2x-slower expectation: gray 83.5 s / colour 90.1 s, comparable to full-CPU run 2 (85.7 s / 77.2 s). The Stage 1 pipeline is essentially serial (single-threaded pdfium rendering + single-threaded pypdf writing; no OCR processes in Stage 1), so extra CPUs were mostly idle. The 47 s spike target was measured for the whole 278-page encode at 150 DPI on 8 CPUs; Stage 1b adds the probe/pack/verify split machinery and the ~918 MB source read, landing at 77-125 s wall on this machine. Linux CI parity: not run.",
+  "gaps": [
+    "Linux CI full-pipeline rebuild benchmark: not run",
+    "Real-case validation (non-synthetic scans): not run",
+    "OCR stages: not implemented in Stage 1, therefore not benchmarked"
+  ]
+}
