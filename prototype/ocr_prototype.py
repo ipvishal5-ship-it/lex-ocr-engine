@@ -102,6 +102,7 @@ def convert(
     if reader.is_encrypted:
         raise ValueError("Encrypted PDFs are not supported")
     writer = PdfWriter()
+    writer.append(reader)  # copies pages and keeps bookmarks
     phase = {"render_seconds": 0.0, "recognition_seconds": 0.0, "overlay_seconds": 0.0, "save_seconds": 0.0, "ocr_pages": 0}
     total = len(reader.pages)
     arguments = ["-l", language, "--dpi", str(dpi)]
@@ -141,7 +142,6 @@ def convert(
             for index, original in enumerate(reader.pages):
                 if any(future.done() for future in pending):
                     collect_finished()
-                writer.add_page(original)
                 if progress:
                     progress(completed, total, f"Checking page {index + 1} of {total}")
                 if len((original.extract_text() or "").strip()) >= 30:

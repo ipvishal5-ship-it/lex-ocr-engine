@@ -227,8 +227,11 @@ def _page_size(page) -> tuple[float, float]:
     return float(box.width), float(box.height)
 
 
-def paginate(source: Path, destination: Path, start: int = 1, progress=None) -> Path:
-    """Add a centered bottom page number to each unrotated, uncropped page."""
+def paginate(source: Path, destination: Path, start: int = 1, progress=None, fmt: str = "{page}") -> Path:
+    """Add a centered bottom page number to each unrotated, uncropped page.
+
+    fmt supports {page} and {total} (the last page number); plain replace, not str.format.
+    """
     if source.resolve() == destination.resolve():
         raise ValueError("Output must differ from input")
     reader = _reader(source)
@@ -239,7 +242,8 @@ def paginate(source: Path, destination: Path, start: int = 1, progress=None) -> 
         data = io.BytesIO()
         overlay = canvas.Canvas(data, pagesize=(width, height))
         overlay.setFont("Helvetica", 10)
-        overlay.drawCentredString(width / 2, 18, str(start + index))
+        label = fmt.replace("{page}", str(start + index)).replace("{total}", str(start + len(writer.pages) - 1))
+        overlay.drawCentredString(width / 2, 18, label)
         overlay.save()
         data.seek(0)
         page.merge_page(PdfReader(data).pages[0])
