@@ -319,8 +319,8 @@ class Stage1Tests(unittest.TestCase):
         with self.assertRaisesRegex(CompressionLimitError, "No compression level fits page 1"):
             split_pdf(source, self.root / "impossible", max_size_mb=0.000001)
         self.assertEqual(list((self.root / "impossible").glob("*.pdf")), [])
-        with self.assertRaisesRegex(ValueError, "between 1 and 42"):
-            split_pdf(source, self.root / "too-many", max_pages=43)
+        with self.assertRaisesRegex(ValueError, "at least 1"):
+            split_pdf(source, self.root / "zero", max_pages=0)
 
     def test_cli_config_and_unsupported_stages(self) -> None:
         digital_pdf(self.inputs / "document.pdf", ["PAGE-1"])

@@ -636,10 +636,12 @@ def split_pdf(doc_path: str | Path, out_dir: str | Path, *, mode: str = "both", 
               name_template: str = "{case}_Part{index:02d}.pdf", case: str = "Case", court: str = "",
               bank: str = "", number: str = "", start_index: int = 1, part_of_total: bool = False,
               progress: ProgressFn | None = None, compress: bool = True,
-              allow_bilevel_g4: bool = False) -> SplitResult:
+              allow_bilevel_g4: bool = False, cut_points: Sequence[int] = ()) -> SplitResult:
+    """cut_points: pages where an item (exhibit) starts; parts end only before one of them
+    unless a single item is bigger than a part, which is then cut with a warning."""
     source, output = Path(doc_path), Path(out_dir)
-    if not 1 <= max_pages <= 42:
-        raise ValueError("Stage 1 max_pages must be between 1 and 42")
+    if max_pages < 1:
+        raise ValueError("max_pages must be at least 1")
     if not math.isfinite(max_size_mb) or max_size_mb <= 0:
         raise ValueError("A positive, finite max_size_mb is required")
     unit = str(size_unit or "MB").strip()
@@ -687,6 +689,15 @@ def split_pdf(doc_path: str | Path, out_dir: str | Path, *, mode: str = "both", 
                     )
                 best = (1, fit_level)
             count, level_index = best
+            if cut_points and first + count <= result.total_pages:
+                safe = [c - first for c in cut_points if first < c <= first + count]
+                if safe:
+                    count = max(safe)
+                else:
+                    item = max((c for c in cut_points if c <= first), default=1)
+                    result.warnings.append(f"Item starting on page {item} is longer than one part; "
+                                           f"cut after page {first + count - 1}")
+                    level_index = cache.attempt(first, count, max_bytes)[2][0]  # fewer pages may fit a better level
             encoded = cache.materialize(first, count, level_index)
             # Verify the REAL serialized part size against the cap.
             probe_attempts = list(cache._last_attempts) or [(encoded.level, len(encoded.data))]

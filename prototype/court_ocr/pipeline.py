@@ -233,8 +233,6 @@ class Pipeline:
                     seconds=merge_seconds,
                     detail=f"{merged.included} document(s) -> 1 PDF; input order preserved",
                 )
-                if not bool(self.cfg.get("split.enabled", True)) and merged.pages > 42:
-                    raise ValueError("A single Stage 1 output cannot exceed 42 pages; enable splitting")
                 size_unit = str(self.cfg.get("split.size_unit", self.cfg.get("compress.size_unit", "MB")) or "MB")
                 unit_mult = unit_bytes(size_unit)
                 split_started = time.perf_counter()
@@ -246,6 +244,7 @@ class Pipeline:
                     max_size_mb=float(self.cfg.get("compress.target_size_mb", 19.6) or self.cfg.get("split.max_size_mb", 19.6)),
                     size_unit=size_unit,
                     keep_bookmark_boundaries=bool(self.cfg.get("split.keep_bookmark_boundaries", False)),
+                    cut_points=tuple(self.cfg.get("split.cut_points") or ()),
                     name_template=str(self.cfg.get("split.name_template", "{case}_Part{index:02d}.pdf")),
                     case=case,
                     court=str(self.cfg.get("case.court", "") or ""),
