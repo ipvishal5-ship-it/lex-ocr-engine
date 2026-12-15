@@ -4,3 +4,6 @@ manual-test/
 ocr 12-2-*/
 original-reference/
 __pycache__/
+.stage1b-bench/
+bench_out*.json
+bench_err*.log

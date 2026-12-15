@@ -90,57 +90,56 @@ def split(source: Path, output_dir: Path, pages_per_part: int) -> list[Path]:
 
 
 def split_to_limit(source: Path, output_dir: Path, pages_per_part: int, max_bytes: int, progress=None) -> list[Path]:
-    """Split by measured file size and page count, without changing page images."""
+    """Split by measured pypdf output size and page count, without changing page images."""
     if pages_per_part < 1 or max_bytes < 1:
         raise ValueError('Page and byte limits must be positive')
+    reader = _reader(source)
     output_dir.mkdir(parents=True, exist_ok=True)
     results: list[Path] = []
-    with pikepdf.open(source) as source_pdf:
-        start = 0
-        while start < len(source_pdf.pages):
-            low, high = 1, min(pages_per_part, len(source_pdf.pages) - start)
-            best = 0
-            with tempfile.NamedTemporaryFile(prefix='.size-candidate-', suffix='.pdf', dir=output_dir, delete=False) as file:
-                candidate = Path(file.name)
-            with tempfile.NamedTemporaryFile(prefix='.size-best-', suffix='.pdf', dir=output_dir, delete=False) as file:
-                best_path = Path(file.name)
-            try:
-                while low <= high:
-                    count = (low + high) // 2
-                    with pikepdf.Pdf.new() as part:
-                        part.pages.extend(source_pdf.pages[start:start + count])
-                        part.remove_unreferenced_resources()
-                        part.save(candidate, compress_streams=True,
-                                  recompress_flate=True,
-                                  object_stream_mode=pikepdf.ObjectStreamMode.generate)
-                    if candidate.stat().st_size <= max_bytes:
-                        best = count
-                        os.replace(candidate, best_path)
-                        low = count + 1
-                    else:
-                        candidate.unlink()
-                        high = count - 1
-                if not best:
-                    raise ValueError(f'Page {start + 1} alone exceeds the size limit. Increase the limit or compress that page separately.')
-                destination = output_dir / f'{source.stem}_part_{len(results) + 1:03d}.pdf'
-                if destination.exists():
-                    raise FileExistsError(f'Refusing to overwrite {destination}')
-                if os.name == 'nt':
-                    os.rename(best_path, destination)
+    start = 0
+    while start < len(reader.pages):
+        low, high = 1, min(pages_per_part, len(reader.pages) - start)
+        best = 0
+        with tempfile.NamedTemporaryFile(prefix='.size-candidate-', suffix='.pdf', dir=output_dir, delete=False) as file:
+            candidate = Path(file.name)
+        with tempfile.NamedTemporaryFile(prefix='.size-best-', suffix='.pdf', dir=output_dir, delete=False) as file:
+            best_path = Path(file.name)
+        try:
+            while low <= high:
+                count = (low + high) // 2
+                writer = PdfWriter()
+                for page in reader.pages[start:start + count]:
+                    writer.add_page(page)
+                with candidate.open('wb') as stream:
+                    writer.write(stream)
+                if candidate.stat().st_size <= max_bytes:
+                    best = count
+                    os.replace(candidate, best_path)
+                    low = count + 1
                 else:
-                    os.link(best_path, destination)
-                    best_path.unlink()
-                results.append(destination)
-                start += best
-                if progress:
-                    progress(start, len(source_pdf.pages), f'Created {len(results)} part(s); {start} of {len(source_pdf.pages)} pages assigned')
-            finally:
-                candidate.unlink(missing_ok=True)
-                best_path.unlink(missing_ok=True)
+                    candidate.unlink()
+                    high = count - 1
+            if not best:
+                raise ValueError(f'Page {start + 1} alone exceeds the size limit. Increase the limit or compress that page separately.')
+            destination = output_dir / f'{source.stem}_part_{len(results) + 1:03d}.pdf'
+            if destination.exists():
+                raise FileExistsError(f'Refusing to overwrite {destination}')
+            if os.name == 'nt':
+                os.rename(best_path, destination)
+            else:
+                os.link(best_path, destination)
+                best_path.unlink()
+            results.append(destination)
+            start += best
+            if progress:
+                progress(start, len(reader.pages), f'Created {len(results)} part(s); {start} of {len(reader.pages)} pages assigned')
+        finally:
+            candidate.unlink(missing_ok=True)
+            best_path.unlink(missing_ok=True)
     return results
 
 
-def check_stamp_clear(source: Path, image_path: Path, page_numbers: list[int], width_percent: float = 20, progress=None) -> None:
+def check_stamp_clear(source: Path, image_path: Path, page_numbers: list[int], width_percent: float = 20, progress=None, at=None) -> None:
     """Reject seal placements over visible dark marks; conservative by design."""
     with Image.open(image_path) as image:
         aspect = image.height / image.width
@@ -155,23 +154,23 @@ def check_stamp_clear(source: Path, image_path: Path, page_numbers: list[int], w
                 stamp_height = stamp_width * aspect
                 if stamp_height > height - 36:
                     raise ValueError('Stamp image is too tall for the page')
-                bitmap = page.render(scale=1, draw_annots=True)
+                # Render only the seal box (crop = points cut from left, bottom, right, top): ~10x faster.
+                left, bottom = _stamp_origin(width, height, stamp_width, stamp_height, at)
+                crop = (max(0.0, left), max(0.0, bottom),
+                        max(0.0, width - left - stamp_width - 1), max(0.0, height - bottom - stamp_height - 1))
+                bitmap = page.render(scale=1, draw_annots=True, crop=crop)
                 try:
-                    with bitmap.to_pil() as rendered:
-                        # PDF coordinates start at the lower-left; images start at the top.
-                        box = (max(0, int(width - stamp_width - 18)),
-                               max(0, int(height - 18 - stamp_height)),
-                               min(rendered.width, int(width - 18) + 1),
-                               min(rendered.height, int(height - 18) + 1))
-                        with rendered.crop(box).convert('L') as region:
-                            if region.point(lambda pixel: 255 if pixel < 200 else 0).getbbox():
-                                conflicts.append(number)
+                    with bitmap.to_pil() as rendered, rendered.convert('L') as region:
+                        if region.point(lambda pixel: 255 if pixel < 200 else 0).getbbox():
+                            conflicts.append(number)
                 finally:
                     bitmap.close()
             finally:
                 page.close()
             if progress:
                 progress(index, len(selected), f'Checking seal position on page {number}')
+            if len(conflicts) > 20:  # enough to refuse and to show the lawyer where
+                break
     if conflicts:
         sample = ', '.join(map(str, conflicts[:20]))
         suffix = ' ...' if len(conflicts) > 20 else ''
@@ -228,19 +227,54 @@ def _page_size(page) -> tuple[float, float]:
     return float(box.width), float(box.height)
 
 
-def paginate(source: Path, destination: Path, start: int = 1, progress=None) -> Path:
-    """Add a centered bottom page number to each unrotated, uncropped page."""
+MARGIN = 18  # points kept clear at every page edge
+
+
+def _place(width: float, height: float, w: float, h: float, at) -> tuple[float, float]:
+    """Lower-left corner for a w x h box centred at `at` = (% from left, % from top), kept inside the margin."""
+    cx, cy = width * at[0] / 100, height * (1 - at[1] / 100)
+    left = min(max(cx - w / 2, MARGIN), width - w - MARGIN)
+    bottom = min(max(cy - h / 2, MARGIN), height - h - MARGIN)
+    return left, bottom
+
+
+def label_box(width: float, height: float, label: str, font: str, size: float, at) -> tuple[float, float, float]:
+    """(left, bottom, text width) of a page-number label; at=None = bottom-centre."""
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    text_w = stringWidth(label, font, size)
+    if at is None:
+        return width / 2 - text_w / 2, MARGIN, text_w
+    left, bottom = _place(width, height, text_w, size, at)
+    return left, bottom, text_w
+
+
+def paginate(source: Path, destination: Path, start: int = 1, progress=None, fmt: str = "{page}",
+             at=None, size: float = 10, bold: bool = False, skip: int = 0) -> Path:
+    """Add a page number to each unrotated, uncropped page.
+
+    fmt supports {page} and {total} (the last page number); plain replace, not str.format.
+    at = (% from left, % from top) of the label centre; None keeps the original bottom-centre spot.
+    The first `skip` pages get no number; numbering of the rest begins at `start`.
+    """
     if source.resolve() == destination.resolve():
         raise ValueError("Output must differ from input")
+    if not 6 <= size <= 24:
+        raise ValueError("Page-number size must be between 6 and 24 points")
     reader = _reader(source)
     writer = PdfWriter()
     writer.append(reader)
+    font = "Helvetica-Bold" if bold else "Helvetica"
+    last = start + len(writer.pages) - skip - 1
     for index, page in enumerate(writer.pages):
+        if index < skip:
+            continue
         width, height = _page_size(page)
         data = io.BytesIO()
         overlay = canvas.Canvas(data, pagesize=(width, height))
-        overlay.setFont("Helvetica", 10)
-        overlay.drawCentredString(width / 2, 18, str(start + index))
+        overlay.setFont(font, size)
+        label = fmt.replace("{page}", str(start + index - skip)).replace("{total}", str(last))
+        left, bottom, _ = label_box(width, height, label, font, size, at)
+        overlay.drawString(left, bottom, label)
         overlay.save()
         data.seek(0)
         page.merge_page(PdfReader(data).pages[0])
@@ -271,8 +305,14 @@ def cover(source: Path, destination: Path, title: str) -> Path:
     return _save(writer, destination)
 
 
-def stamp(source: Path, destination: Path, image_path: Path, page_numbers: list[int], width_percent: float = 20, progress=None) -> Path:
-    """Stamp selected one-based page numbers in the bottom-right corner."""
+def _stamp_origin(width: float, height: float, stamp_width: float, stamp_height: float, at) -> tuple[float, float]:
+    if at is None:  # original bottom-right corner
+        return width - stamp_width - MARGIN, MARGIN
+    return _place(width, height, stamp_width, stamp_height, at)
+
+
+def stamp(source: Path, destination: Path, image_path: Path, page_numbers: list[int], width_percent: float = 20, progress=None, at=None) -> Path:
+    """Stamp selected one-based page numbers; at = (% from left, % from top) of the seal centre, None = bottom-right."""
     if source.resolve() == destination.resolve():
         raise ValueError("Output must differ from input")
     if not 0 < width_percent <= 50:
@@ -282,7 +322,7 @@ def stamp(source: Path, destination: Path, image_path: Path, page_numbers: list[
         raise ValueError("Stamp page selection is empty or out of range")
     for number in sorted(set(page_numbers)):
         _page_size(reader.pages[number - 1])
-    check_stamp_clear(source, image_path, page_numbers, width_percent, progress=progress)
+    check_stamp_clear(source, image_path, page_numbers, width_percent, progress=progress, at=at)
     with Image.open(image_path) as image:
         aspect = image.height / image.width
     writer = PdfWriter()
@@ -297,10 +337,139 @@ def stamp(source: Path, destination: Path, image_path: Path, page_numbers: list[
             raise ValueError("Stamp image is too tall for the page")
         data = io.BytesIO()
         overlay = canvas.Canvas(data, pagesize=(width, height))
-        overlay.drawImage(ImageReader(str(image_path)), width - stamp_width - 18, 18, stamp_width, stamp_height, mask="auto")
+        left, bottom = _stamp_origin(width, height, stamp_width, stamp_height, at)
+        overlay.drawImage(ImageReader(str(image_path)), left, bottom, stamp_width, stamp_height, mask="auto")
         overlay.save()
         data.seek(0)
         page.merge_page(PdfReader(data).pages[0])
         if progress:
             progress(index, len(selected), f'Sealed page {number}')
     return _save(writer, destination)
+
+
+# --- Page clean-up: upright + A4 (Level 1a step 3) ---------------------------------------------
+A4_PT = (595.28, 841.89)
+SCAN_TEXT_CHARS = 30  # pages with less extractable text than this are treated as scans for OSD
+
+
+def detect_rotation(image_path: Path, tesseract: str, tessdata: Path | None = None, min_confidence: float = 2.0) -> int:
+    """Clockwise degrees (0/90/180/270) that make a scanned page upright, from Tesseract OSD.
+
+    ponytail: min_confidence is a calibration knob; OSD gave 3-6 on real case scans. Blank or
+    picture-only pages fail OSD and stay as they are.
+    """
+    import re
+    import subprocess
+    cmd = [tesseract, str(image_path), "-", "--psm", "0", "--dpi", "150"]
+    if tessdata:
+        cmd += ["--tessdata-dir", str(tessdata)]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    rotate = re.search(r"Rotate:\s*(\d+)", out)
+    confidence = re.search(r"Orientation confidence:\s*([\d.]+)", out)
+    if not rotate or not confidence or float(confidence.group(1)) < min_confidence:
+        return 0
+    return int(rotate.group(1)) % 360
+
+
+def _fit_to_a4(page) -> bool:
+    """Flatten /Rotate, then scale the visible (crop) box onto an A4 page of the same orientation.
+
+    Content outside the crop box stays hidden (clip). Returns False if the page was already A4.
+    ponytail: link annotations are not moved; scans rarely have any.
+    """
+    from pypdf.generic import ContentStream, FloatObject, NameObject, RectangleObject
+    rotated = page.rotation % 360 != 0
+    if rotated:
+        page.transfer_rotation_to_content()
+    box = page.cropbox
+    left, bottom, w, h = float(box.left), float(box.bottom), float(box.width), float(box.height)
+    tw, th = A4_PT if h >= w else A4_PT[::-1]
+    same_box = page.cropbox == page.mediabox and left == 0 and bottom == 0
+    if not rotated and same_box and abs(w - tw) <= 2 and abs(h - th) <= 2:
+        return False
+    s = min(tw / w, th / h)
+    dx, dy = (tw - w * s) / 2, (th - h * s) / 2
+    f = lambda *v: [FloatObject(round(x, 4)) for x in v]
+    contents = page.get_contents()
+    ops = ContentStream(contents, page.indirect_reference.pdf).operations if contents is not None else []
+    stream = ContentStream(None, page.indirect_reference.pdf)
+    stream.operations = ([([], b"q"), (f(dx, dy, w * s, h * s), b"re"), ([], b"W"), ([], b"n"),
+                          (f(s, 0, 0, s, dx - left * s, dy - bottom * s), b"cm")] + ops + [([], b"Q")])
+    page.replace_contents(stream)
+    a4 = RectangleObject([0, 0, tw, th])
+    page.mediabox = a4
+    page.cropbox = a4
+    for name in ("/TrimBox", "/BleedBox", "/ArtBox"):
+        if name in page:
+            page[NameObject(name)] = a4
+    return True
+
+
+def normalize_pages(source: Path, destination: Path, a4: bool = True, auto_rotate: bool = True,
+                    tesseract: str | None = None, tessdata: Path | None = None, workers: int = 1, progress=None) -> dict:
+    """Turn sideways/upside-down scans upright (OSD) and fit every page to A4. Never drops or reorders pages."""
+    from concurrent.futures import ThreadPoolExecutor
+    if source.resolve() == destination.resolve():
+        raise ValueError("Output must differ from input")
+    reader = _reader(source)
+    total = len(reader.pages)
+    turns: dict[int, int] = {}
+    if auto_rotate and tesseract:
+        scans = [i for i, p in enumerate(reader.pages) if len((p.extract_text() or "").strip()) < SCAN_TEXT_CHARS]
+        with tempfile.TemporaryDirectory(prefix="osd_") as tmp, pdfium.PdfDocument(source) as doc:
+            images = []
+            for i in scans:  # render serially (pdfium is not thread-safe), detect in parallel
+                page = doc[i]
+                try:
+                    path = Path(tmp) / f"{i}.png"
+                    page.render(scale=150 / 72).to_pil().convert("L").save(path)
+                    images.append((i, path))
+                finally:
+                    page.close()
+            with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+                for (i, _), deg in zip(images, pool.map(lambda item: detect_rotation(item[1], tesseract, tessdata), images)):
+                    if deg:
+                        turns[i] = deg
+    writer = PdfWriter()
+    writer.append(reader)
+    resized = 0
+    for i, page in enumerate(writer.pages):
+        if i in turns:
+            page.rotate(turns[i])
+        if a4:
+            resized += _fit_to_a4(page)
+        elif page.rotation % 360:
+            page.transfer_rotation_to_content()  # numbers/seal need unrotated pages
+        if progress:
+            progress(i + 1, total, f"Cleaned page {i + 1} of {total}")
+    _save(writer, destination)
+    return {"pages": total, "rotated": sorted(p + 1 for p in turns), "resized": resized}
+
+
+# --- Bookmarks per index item in every final part (Level 1a step 5) ----------------------------
+def bookmark_part(source: Path, destination: Path, entries: list[tuple[str, int]], first: int, last: int) -> int:
+    """Replace a part's bookmarks with the index entries that fall on its bundle pages [first, last].
+
+    entries = [(title, first bundle page)] in bundle order. If the part opens in the middle of an
+    item, that item is bookmarked on the part's first page as "(continued)". Returns bookmarks added.
+    """
+    if source.resolve() == destination.resolve():
+        raise ValueError("Output must differ from input")
+    reader = _reader(source)
+    if len(reader.pages) != last - first + 1:
+        raise ValueError("Part page count does not match its bundle page range")
+    writer = PdfWriter()
+    writer.append(reader, import_outline=False)
+    marks: list[tuple[str, int]] = []
+    before = [title for title, page in entries if page < first]
+    if before and not any(page == first for _, page in entries):
+        marks.append((f"{before[-1]} (continued)", 0))
+    marks += [(title, page - first) for title, page in entries if first <= page <= last]
+    for title, index in marks:
+        writer.add_outline_item(title[:120], index)
+    writer.page_mode = "/UseOutlines"  # open with the bookmark panel showing
+    _save(writer, destination)
+    return len(marks)
