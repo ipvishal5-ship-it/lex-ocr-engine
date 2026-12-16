@@ -76,3 +76,27 @@ with tempfile.TemporaryDirectory() as directory:
     except FileExistsError:
         pass
     print("PASS: merge/order/bookmarks, split, compression, cover, pagination, stamp, input and failure safety")
+
+# Page clean-up: tilted scans are straightened, straight ones left alone; short typed pages keep their text.
+from PIL import ImageDraw
+import pypdfium2 as pdfium
+from pdf_workflow import detect_skew, normalize_pages
+from court_ocr.pdf_ops import _has_digital_text
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    sheet = Image.new("L", (1240, 1754), 255)
+    for y in range(150, 1600, 48):
+        ImageDraw.Draw(sheet).rectangle((120, y, 1100, y + 14), fill=0)  # text-line stand-ins
+    for tilt in (3, 0):
+        sheet.rotate(tilt, fillcolor=255).save(root / f"in{tilt}.pdf", resolution=150)
+        result = normalize_pages(root / f"in{tilt}.pdf", root / f"out{tilt}.pdf", deskew=True, auto_rotate=False)
+        assert list(result["straightened"].values()) == ([-3.0] if tilt else []), result
+        with pdfium.PdfDocument(root / f"out{tilt}.pdf") as doc:
+            assert detect_skew(doc[0].render(scale=150 / 72).to_pil()) == 0.0
+    short = root / "short.pdf"
+    page = canvas.Canvas(str(short))
+    page.drawString(72, 700, "Place: Pune")
+    page.save()
+    assert _has_digital_text(PdfReader(short).pages[0])
+    assert not _has_digital_text(PdfReader(root / "in3.pdf").pages[0])
+    print("PASS: deskew, short typed pages keep text")

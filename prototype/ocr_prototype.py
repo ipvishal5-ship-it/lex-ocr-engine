@@ -48,6 +48,20 @@ def _recognize_scan(command: list[str], environment: dict[str, str], timeout: in
     return perf_counter() - started
 
 
+def _confidence(tsv_path: Path) -> float | None:
+    """Mean Tesseract word confidence (0-100) for one page; None when no words were found (blank or picture page)."""
+    scores = []
+    for line in tsv_path.read_text(encoding="utf-8", errors="replace").splitlines()[1:]:
+        cells = line.split("\t")
+        if len(cells) == 12 and cells[0] == "5" and cells[11].strip():
+            try:
+                scores.append(float(cells[10]))
+            except ValueError:
+                pass
+    scores = [c for c in scores if c >= 0]
+    return round(sum(scores) / len(scores), 1) if scores else None
+
+
 def _add_text_layer(target: PageObject, layer_path: Path, corners: BitmapAxes, page: int) -> None:
     layer = PdfReader(layer_path)
     if len(layer.pages) != 1:
@@ -76,8 +90,11 @@ def convert(
     page_timeout: int = 600,
     progress: PageProgress | None = None,
     workers: int = 1,
-) -> None:
-    """Publish OCR in source order. Recognition timings sum the workers' durations."""
+) -> dict[int, float | None]:
+    """Publish OCR in source order. Recognition timings sum the workers' durations.
+
+    Returns {1-based page: mean word confidence} for every page that was OCR'd.
+    """
     source, output = source.resolve(), output.resolve()
     if source == output or output.exists():
         raise ValueError("Output must be a new file, different from the input")
@@ -108,7 +125,7 @@ def convert(
     arguments = ["-l", language, "--dpi", str(dpi)]
     if tessdata is not None:
         arguments.extend(["--tessdata-dir", str(tessdata)])
-    arguments.extend(["-c", "tessedit_create_pdf=1", "-c", "textonly_pdf=1"])
+    arguments.extend(["-c", "tessedit_create_pdf=1", "-c", "textonly_pdf=1", "-c", "tessedit_create_tsv=1"])
     environment = os.environ.copy()
     if workers > 1:
         # Prevent each Tesseract process from competing for several CPU cores.
@@ -119,6 +136,7 @@ def convert(
         temp = Path(temporary)
         pending: dict[Future[float], tuple[int, Path, BitmapAxes]] = {}
         completed = 0
+        confidence: dict[int, float | None] = {}
 
         def collect_finished() -> None:
             nonlocal completed
@@ -130,6 +148,10 @@ def convert(
                 started = perf_counter()
                 _add_text_layer(writer.pages[index], layer_path, corners, index + 1)
                 layer_path.unlink()
+                tsv = layer_path.with_suffix(".tsv")
+                if tsv.exists():
+                    confidence[index + 1] = _confidence(tsv)
+                    tsv.unlink()
                 phase["overlay_seconds"] += perf_counter() - started
                 phase["ocr_pages"] += 1
                 completed += 1
@@ -184,6 +206,7 @@ def convert(
     phase["save_seconds"] += perf_counter() - started
     if timings is not None:
         timings.update(phase)
+    return confidence
 
 
 if __name__ == "__main__":

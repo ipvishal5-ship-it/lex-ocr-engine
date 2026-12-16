@@ -10,7 +10,7 @@ from typing import Iterable
 from PIL import Image, ImageSequence
 import pikepdf
 import pypdfium2 as pdfium
-from pypdf import PdfReader, PdfWriter
+from pypdf import PdfReader, PdfWriter, Transformation
 from reportlab.pdfgen import canvas
 from reportlab.lib.utils import ImageReader
 
@@ -374,6 +374,35 @@ def detect_rotation(image_path: Path, tesseract: str, tessdata: Path | None = No
     return int(rotate.group(1)) % 360
 
 
+MAX_SKEW = 5.0   # ponytail: calibration knobs; scans skewed more than 5 degrees are left for a re-scan
+MIN_SKEW = 0.4   # below this the eye cannot see it and resampling is not worth it
+
+
+def _row_score(ink: Image.Image, angle: float) -> float:
+    """Sharpness of the horizontal ink profile after rotating by angle; straight text lines score highest."""
+    # angle 0 still resamples (Pillow copies on exact 0), so every angle is blurred alike and compared fairly
+    turned = ink.rotate(angle or 1e-6, resample=Image.Resampling.BILINEAR, fillcolor=0)
+    rows = list(turned.resize((1, ink.height), Image.Resampling.BOX).getdata())
+    return sum((a - b) ** 2 for a, b in zip(rows, rows[1:]))
+
+
+def detect_skew(image: Image.Image) -> float:
+    """Counter-clockwise degrees that straighten the text lines of an upright page (projection profile, Pillow only)."""
+    gray = image.convert("L")
+    gray.thumbnail((700, 700))
+    w, h = gray.size  # inner 76% only: dark photocopy edges and shadows at the border fake a strong line
+    ink = gray.crop((w * 12 // 100, h * 12 // 100, w * 88 // 100, h * 88 // 100)).point(lambda v: 255 if v < 140 else 0)
+    if not ink.getbbox():
+        return 0.0
+    coarse = max((a / 2 for a in range(int(-MAX_SKEW * 2), int(MAX_SKEW * 2) + 1)), key=lambda a: _row_score(ink, a))
+    best = max((coarse + d / 10 for d in range(-4, 5)), key=lambda a: _row_score(ink, a))
+    flat = _row_score(ink, 0.0)
+    # Only trust a clear win: photos and blank pages give flat profiles at every angle.
+    if abs(best) < MIN_SKEW or abs(best) > MAX_SKEW or _row_score(ink, best) < flat * 1.15:
+        return 0.0
+    return round(best, 1)
+
+
 def _fit_to_a4(page) -> bool:
     """Flatten /Rotate, then scale the visible (crop) box onto an A4 page of the same orientation.
 
@@ -409,15 +438,18 @@ def _fit_to_a4(page) -> bool:
 
 
 def normalize_pages(source: Path, destination: Path, a4: bool = True, auto_rotate: bool = True,
-                    tesseract: str | None = None, tessdata: Path | None = None, workers: int = 1, progress=None) -> dict:
-    """Turn sideways/upside-down scans upright (OSD) and fit every page to A4. Never drops or reorders pages."""
+                    tesseract: str | None = None, tessdata: Path | None = None, workers: int = 1, progress=None,
+                    deskew: bool = False) -> dict:
+    """Turn sideways/upside-down scans upright (OSD), straighten slightly tilted ones (deskew) and fit
+    every page to A4. Never drops or reorders pages."""
     from concurrent.futures import ThreadPoolExecutor
     if source.resolve() == destination.resolve():
         raise ValueError("Output must differ from input")
     reader = _reader(source)
     total = len(reader.pages)
     turns: dict[int, int] = {}
-    if auto_rotate and tesseract:
+    tilts: dict[int, float] = {}
+    if (auto_rotate and tesseract) or deskew:
         scans = [i for i, p in enumerate(reader.pages) if len((p.extract_text() or "").strip()) < SCAN_TEXT_CHARS]
         with tempfile.TemporaryDirectory(prefix="osd_") as tmp, pdfium.PdfDocument(source) as doc:
             images = []
@@ -429,10 +461,19 @@ def normalize_pages(source: Path, destination: Path, a4: bool = True, auto_rotat
                     images.append((i, path))
                 finally:
                     page.close()
+            def inspect(item):
+                deg = detect_rotation(item[1], tesseract, tessdata) if auto_rotate and tesseract else 0
+                if not deskew:
+                    return deg, 0.0
+                with Image.open(item[1]) as image:
+                    return deg, detect_skew(image.rotate(-deg, expand=True) if deg else image)
+
             with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-                for (i, _), deg in zip(images, pool.map(lambda item: detect_rotation(item[1], tesseract, tessdata), images)):
+                for (i, _), (deg, tilt) in zip(images, pool.map(inspect, images)):
                     if deg:
                         turns[i] = deg
+                    if tilt:
+                        tilts[i] = tilt
     writer = PdfWriter()
     writer.append(reader)
     resized = 0
@@ -443,10 +484,15 @@ def normalize_pages(source: Path, destination: Path, a4: bool = True, auto_rotat
             resized += _fit_to_a4(page)
         elif page.rotation % 360:
             page.transfer_rotation_to_content()  # numbers/seal need unrotated pages
+        if i in tilts:  # rotate the content about the page centre; the page itself stays put
+            box = page.mediabox
+            cx, cy = float(box.left) + float(box.width) / 2, float(box.bottom) + float(box.height) / 2
+            page.add_transformation(Transformation().translate(-cx, -cy).rotate(tilts[i]).translate(cx, cy))
         if progress:
             progress(i + 1, total, f"Cleaned page {i + 1} of {total}")
     _save(writer, destination)
-    return {"pages": total, "rotated": sorted(p + 1 for p in turns), "resized": resized}
+    return {"pages": total, "rotated": sorted(p + 1 for p in turns), "resized": resized,
+            "straightened": {p + 1: t for p, t in sorted(tilts.items())}}
 
 
 # --- Bookmarks per index item in every final part (Level 1a step 5) ----------------------------

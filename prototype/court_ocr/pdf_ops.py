@@ -295,7 +295,14 @@ def _has_digital_text(page: object) -> bool:
         text = page.extract_text(extraction_mode="layout") or ""
     except TypeError:  # older pypdf without extraction_mode
         text = page.extract_text() or ""
-    return len(text.strip()) >= 30
+    text = text.strip()
+    if len(text) >= 30:
+        return True
+    # A short typed page (signature, "Place/Date") has text but no picture: rasterizing it would only lose the text.
+    try:
+        return bool(text) and not page.images
+    except Exception:  # unreadable image dictionary: treat as a scan, as before
+        return False
 
 
 def _has_significant_colour(image: Image.Image) -> bool:
