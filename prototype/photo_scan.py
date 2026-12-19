@@ -26,6 +26,7 @@ WORK = 480                 # long side (px) the page is searched at
 MIN_AREA = 0.08            # the page covers at least this share of the photo
 MIN_SIDE_SUPPORT = 0.55    # each page side: share of its length that lies on a real edge
 MIN_MEAN_SUPPORT = 0.72    # all four sides together
+MIN_SIDE_CONTRAST = 0.3    # each side's edge at least this strong relative to the strongest side's
 MAX_SIDE = 3508            # output long side cap (A4 at 300 dpi)
 SHARP_MIN = 0.55           # blur: Laplacian peak / ink depth below this = blurry
 DARK_BELOW = 85            # paper median grey below this = too dark
@@ -78,7 +79,7 @@ def _edges(small: Image.Image):
     thr = max(30.0, 0.25 * float(np.percentile(mag, 99.5)))
     thin = _thin(mag, gx, gy)
     edge = (mag > thr) & thin
-    faint = (mag > max(15.0, thr / 2)) & thin     # used only to confirm a side, never to propose one
+    faint = (mag > max(15.0, thr / 2)) & thin     # confirms sides; proposes them only when strong edges found no page
     ang = (np.degrees(np.arctan2(gy, gx)) + 180.0) % 180.0
     return edge, faint, ang, gx, gy, mag, np.asarray(grey, dtype=np.float32), np.asarray(closed, dtype=np.float32), np.asarray(sat, dtype=np.float32)
 
@@ -220,15 +221,25 @@ def _well_shaped(p: np.ndarray) -> bool:
     return True
 
 
-def _near_maps(faint: np.ndarray, ang: np.ndarray) -> list[np.ndarray]:
-    """For each 15-degree direction bin: where an edge running that way lies within 2 px.
+def _dilate(a: np.ndarray, r: int = 2) -> np.ndarray:
+    """Largest value within r px in a square: Pillow's MaxFilter(2r + 1) for any array, many times faster."""
+    v = a.copy()
+    for k in range(1, r + 1):
+        np.maximum(v[k:], a[:-k], out=v[k:])
+        np.maximum(v[:-k], a[k:], out=v[:-k])
+    out = v.copy()
+    for k in range(1, r + 1):
+        np.maximum(out[:, k:], v[:, :-k], out=out[:, k:])
+        np.maximum(out[:, :-k], v[:, k:], out=out[:, :-k])
+    return out
+
+
+def _near_maps(faint: np.ndarray, ang: np.ndarray, mag: np.ndarray) -> list[np.ndarray]:
+    """For each 15-degree direction bin: the strongest edge running that way within 2 px (0 where there is none).
     A side is only supported by edges running along it, so wood grain or text across it does not count."""
     bins = (ang // 15).astype(int) % 12
-    maps = []
-    for k in range(12):
-        m = faint & ((bins == k) | (bins == (k - 1) % 12) | (bins == (k + 1) % 12))
-        maps.append(np.asarray(Image.fromarray(m.astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(5)), dtype=bool))
-    return maps
+    one = [np.where(faint & (bins == k), mag, 0.0).astype(np.float32) for k in range(12)]
+    return [_dilate(np.maximum(np.maximum(one[k - 1], one[k]), one[(k + 1) % 12])) for k in range(12)]
 
 
 def _normal_deg(a: np.ndarray, b: np.ndarray) -> float:
@@ -236,9 +247,10 @@ def _normal_deg(a: np.ndarray, b: np.ndarray) -> float:
     return math.degrees(math.atan2(d[0], -d[1])) % 180      # direction of the side's normal = edge gradient direction
 
 
-def _support(p: np.ndarray, maps: list[np.ndarray]) -> list[float]:
+def _support(p: np.ndarray, maps: list[np.ndarray]) -> tuple[list[float], list[float]]:
+    """Per side: the share of its length lying on an edge that runs along it, and that edge's typical strength."""
     h, w = maps[0].shape
-    out = []
+    share, strength = [], []
     for i in range(4):
         a, b = p[i], p[(i + 1) % 4]
         near = maps[int(_normal_deg(a, b) // 15) % 12]
@@ -247,19 +259,21 @@ def _support(p: np.ndarray, maps: list[np.ndarray]) -> list[float]:
         pts = np.round(a + (b - a) * t).astype(int)
         pts[:, 0] = pts[:, 0].clip(0, w - 1)
         pts[:, 1] = pts[:, 1].clip(0, h - 1)
-        out.append(float(near[pts[:, 1], pts[:, 0]].mean()))
-    return out
+        vals = near[pts[:, 1], pts[:, 0]]
+        share.append(float((vals > 0).mean()))
+        strength.append(float(np.median(vals)))
+    return share, strength
 
 
 def _cuts_text(p: np.ndarray, grey, closed, sat) -> bool:
-    """True when just outside some side there is still paper with writing on it: we would be inside the page."""
+    """True when just outside some side there is still paper with writing on it: we would be inside the page.
+    Paper is judged against the paper just inside the same side, so a shadow across the page cannot hide it."""
     h, w = grey.shape
     inside = Image.new("L", (w, h), 0)
     ImageDraw.Draw(inside).polygon([tuple(x) for x in p], fill=1)
     inside_mask = np.asarray(inside, dtype=bool)
     if inside_mask.sum() < 50:
         return True
-    paper = float(np.percentile(closed[inside_mask], 60))
     band_w = max(6.0, 0.04 * math.hypot(w, h))
     centre = p.mean(axis=0)
     for i in range(4):
@@ -268,11 +282,15 @@ def _cuts_text(p: np.ndarray, grey, closed, sat) -> bool:
         normal = np.array([d[1], -d[0]]) / (np.linalg.norm(d) + 1e-9)
         if np.dot(normal, (a + b) / 2 - centre) < 0:
             normal = -normal
-        band = Image.new("L", (w, h), 0)
-        ImageDraw.Draw(band).polygon([tuple(a), tuple(b), tuple(b + normal * band_w), tuple(a + normal * band_w)], fill=1)
-        m = np.asarray(band, dtype=bool) & ~inside_mask
+        bands = []
+        for s in (1, -1):         # just outside, just inside
+            band = Image.new("L", (w, h), 0)
+            ImageDraw.Draw(band).polygon([tuple(a), tuple(b), tuple(b + s * normal * band_w), tuple(a + s * normal * band_w)], fill=1)
+            bands.append(np.asarray(band, dtype=bool))
+        m, within = bands[0] & ~inside_mask, bands[1] & inside_mask
         if m.sum() < 30:      # this side runs along the photo's own border
             continue
+        paper = float(np.percentile(closed[within if within.sum() >= 30 else inside_mask], 60))
         paperish = float(((closed[m] > paper - 30) & (sat[m] < 50)).mean())
         ink = float(((closed[m] - grey[m]) > 28).mean())
         if paperish > 0.6 and ink > 0.01:
@@ -280,18 +298,11 @@ def _cuts_text(p: np.ndarray, grey, closed, sat) -> bool:
     return False
 
 
-def find_page(image: Image.Image) -> Corners | None:
-    """The page's four corners as fractions of the photo, or None when they cannot be found with confidence."""
-    image = image.convert("RGB")
-    scale = min(1.0, WORK / max(image.size))
-    small = image.resize((max(8, round(image.width * scale)), max(8, round(image.height * scale))), Image.BILINEAR)
-    w, h = small.size
-    edge, faint, ang, gx, gy, mag, grey, closed, sat = _edges(small)
-    maps = _near_maps(faint, ang)
-    lines = _lines(edge, gx, gy, mag)
+def _quads(lines, maps, w: int, h: int) -> list[tuple[float, float, np.ndarray]]:
+    """Every well-shaped quad of two roughly parallel line pairs whose sides lie on real edges: (area, support, corners)."""
     pairs = [(a, b) for a, b in combinations(lines, 2) if _angle_gap(a[1], b[1]) <= 25]
     tol = 0.01 * max(w, h)
-    candidates = []
+    out = []
     for (a, b), (c, d) in combinations(pairs, 2):
         if _angle_gap(_mean_dir(a[1], b[1]), _mean_dir(c[1], d[1])) < 50 or len({a, b, c, d}) < 4:
             continue
@@ -307,16 +318,38 @@ def find_page(image: Image.Image) -> Corners | None:
         area = _area(p)
         if area < MIN_AREA * w * h or not _well_shaped(p):
             continue
-        sup = _support(p, maps)
-        if min(sup) >= MIN_SIDE_SUPPORT and sum(sup) / 4 >= MIN_MEAN_SUPPORT:
-            candidates.append((area, sum(sup), p))
-    # Largest first: the outer page border beats a table box printed on it, so nothing printed is cut off.
-    for _, _, p in sorted(candidates, key=lambda c: (round(c[0] / (w * h), 2), c[1]), reverse=True):
-        p = _refine(p, faint, ang)
-        p[:, 0] = p[:, 0].clip(0, w - 1)
-        p[:, 1] = p[:, 1].clip(0, h - 1)
-        if not _cuts_text(p, grey, closed, sat):
-            return [(round(float(x) / (w - 1), 4), round(float(y) / (h - 1), 4)) for x, y in p]
+        sup, strength = _support(p, maps)
+        # The page lies on one desk, so its four borders show much the same contrast: a side far fainter than
+        # the others lies on wood grain or a shadow line, not on the border.
+        if (min(sup) >= MIN_SIDE_SUPPORT and sum(sup) / 4 >= MIN_MEAN_SUPPORT
+                and min(strength) >= MIN_SIDE_CONTRAST * max(strength)):
+            out.append((area, sum(sup), p))
+    return out
+
+
+def find_page(image: Image.Image) -> Corners | None:
+    """The page's four corners as fractions of the photo, or None when they cannot be found with confidence."""
+    image = image.convert("RGB")
+    scale = min(1.0, WORK / max(image.size))
+    small = image.resize((max(8, round(image.width * scale)), max(8, round(image.height * scale))), Image.BILINEAR)
+    w, h = small.size
+    edge, faint, ang, gx, gy, mag, grey, closed, sat = _edges(small)
+    maps = _near_maps(faint, ang, mag)
+    tried: list[np.ndarray] = []
+    # Sides are proposed from strong edges; from faint ones only when that finds no page (a border lying in a
+    # shadow on a white bedsheet is faint all along). Every quad passes the same checks either way.
+    for source in (edge, faint):
+        quads = _quads(_lines(source, gx, gy, mag), maps, w, h)
+        # Largest first: the outer page border beats a table box printed on it, so nothing printed is cut off.
+        for _, _, p in sorted(quads, key=lambda c: (round(c[0] / (w * h), 2), c[1]), reverse=True):
+            if any(np.abs(p - q).max() < 0.5 for q in tried):     # the faint pass finds the strong pass's quads again
+                continue
+            tried.append(p)
+            p = _refine(p, faint, ang)
+            p[:, 0] = p[:, 0].clip(0, w - 1)
+            p[:, 1] = p[:, 1].clip(0, h - 1)
+            if not _cuts_text(p, grey, closed, sat):
+                return [(round(float(x) / (w - 1), 4), round(float(y) / (h - 1), 4)) for x, y in p]
     return None
 
 

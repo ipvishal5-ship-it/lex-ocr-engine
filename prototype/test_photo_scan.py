@@ -187,3 +187,40 @@ def test_random_photos_never_cut_the_page():
             assert error(corners, ps.order_corners(truth).tolist()) < 0.015, args
             found += 1
     assert found >= 5
+
+
+@pytest.mark.parametrize("seed, args", [
+    (61020, dict(rx=-20.6, ry=10.4, rz=91.9, fill=0.46)),
+    (61037, dict(rx=-15.2, ry=0.6, rz=97.7, fill=0.51)),
+    (61047, dict(rx=-7.8, ry=-12.1, rz=92.4, fill=0.47)),
+])
+def test_wood_grain_along_a_sideways_page_never_wins(seed, args):
+    """Small page turned sideways: its long sides run with the grain, and a grain line beside one used to win."""
+    img, truth = photo("wood", seed=seed, **args)
+    found = ps.find_page(img)
+    assert found is not None and error(found, ps.order_corners(truth).tolist()) < 0.015, (found, truth)
+
+
+@pytest.mark.parametrize("seed, args", [
+    (7002, dict(rx=-2.7, ry=11.7, rz=-12.0, fill=0.6)),
+    (7011, dict(rx=2.3, ry=-7.4, rz=0.2, fill=0.6)),
+    (7107, dict(rx=-3.4, ry=-4.2, rz=-12.9, fill=0.6)),
+])
+def test_border_in_shadow_on_a_white_sheet_is_found(seed, args):
+    """Bottom border in the phone's shadow on a white bedsheet: faint all along, but still the page."""
+    img, truth = photo("sheet", seed=seed, **args)
+    found = ps.find_page(img)
+    assert found is not None and error(found, ps.order_corners(truth).tolist()) < 0.015, (found, truth)
+
+
+def test_a_shadow_does_not_hide_writing_beyond_a_side():
+    """A quad stopping halfway down the page is refused, even where a hard shadow darkens that half."""
+    img, truth = photo("cloth", shade=False, rx=0.0, ry=0.0, rz=0.0, fill=0.8)
+    a = np.asarray(img, dtype=float)
+    a[int(0.4 * a.shape[0]):] *= 0.55
+    small = Image.fromarray(a.astype(np.uint8)).resize((480, 360), Image.BILINEAR)
+    *_, grey, closed, sat = ps._edges(small)
+    tl, tr, br, bl = (np.array(c) * [479, 359] for c in truth)
+    half = np.array([tl, tr, tr + 0.6 * (br - tr), tl + 0.6 * (bl - tl)])
+    assert ps._cuts_text(half, grey, closed, sat)
+    assert not ps._cuts_text(np.array([tl, tr, br, bl]), grey, closed, sat)
