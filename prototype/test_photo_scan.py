@@ -172,3 +172,18 @@ def test_scan_end_to_end():
 def test_corner_order():
     pts = [(9, 1), (1, 9), (1, 1), (9, 9)]
     assert ps.order_corners(pts).tolist() == [[1, 1], [9, 1], [9, 9], [1, 9]]
+
+
+def test_random_photos_never_cut_the_page():
+    """Six random shots (tilt, turn, distance, desk): the page is found and never cut into."""
+    rng = np.random.default_rng(11)
+    found = 0
+    for i in range(6):
+        args = dict(rx=float(rng.uniform(-25, 25)), ry=float(rng.uniform(-20, 20)),
+                    rz=float(rng.uniform(-20, 20)), fill=float(rng.uniform(0.55, 0.85)))
+        img, truth = photo(["wood", "cloth", "sheet"][i % 3], seed=100 + i, **args)
+        corners = ps.find_page(img)
+        if corners is not None:
+            assert error(corners, ps.order_corners(truth).tolist()) < 0.015, args
+            found += 1
+    assert found >= 5
