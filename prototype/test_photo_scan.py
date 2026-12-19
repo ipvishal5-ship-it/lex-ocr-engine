@@ -1,0 +1,174 @@
+"""Phone-photo scanner on synthetic photos: a made-up page, tilted by a pinhole camera onto a desk.
+
+Run: python -m pytest -q test_photo_scan.py   (no real papers anywhere: this repo is public)
+"""
+import math
+
+import numpy as np
+import pytest
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+import photo_scan as ps
+
+A4 = 1 / math.sqrt(2)
+
+
+def page(w=1240, h=1754, dark_block=False):
+    """An A4 page at 150 dpi: heading, 36 lines of text, a ruled table, a blue stamp."""
+    im = Image.new("RGB", (w, h), (246, 244, 238))
+    d = ImageDraw.Draw(im)
+    try:
+        font = ImageFont.load_default(size=24)
+    except TypeError:
+        font = ImageFont.load_default()
+    d.text((110, 90), "BEFORE THE DEBTS RECOVERY TRIBUNAL - SECURITISATION APPLICATION", fill=(20, 20, 24), font=font)
+    for i in range(36):
+        d.text((110, 160 + i * 34), f"{i + 1}. The applicant states that the notice dated 01.02.2025 was served as below {i}",
+               fill=(28, 28, 34), font=font)
+    d.rectangle((110, 1430, w - 110, 1600), outline=(15, 15, 15), width=3)
+    d.line((110, 1515, w - 110, 1515), fill=(15, 15, 15), width=2)
+    d.ellipse((w - 330, 1620, w - 150, 1720), outline=(40, 60, 170), width=6)
+    if dark_block:
+        d.rectangle((140, 200, 460, 600), fill=(55, 50, 48))
+    return im
+
+
+def camera(pw, ph, size=(2000, 1500), rx=16.0, ry=-9.0, rz=6.0, fill=0.62, f_mul=1.05):
+    """Where the page corners land in a photo taken by a pinhole camera (TL, TR, BR, BL, pixels)."""
+    W, H = size
+    f = f_mul * max(W, H)
+    a, b, c = (math.radians(x) for x in (rx, ry, rz))
+    R = (np.array([[1, 0, 0], [0, math.cos(a), -math.sin(a)], [0, math.sin(a), math.cos(a)]])
+         @ np.array([[math.cos(b), 0, math.sin(b)], [0, 1, 0], [-math.sin(b), 0, math.cos(b)]])
+         @ np.array([[math.cos(c), -math.sin(c), 0], [math.sin(c), math.cos(c), 0], [0, 0, 1]]))
+    pts3 = np.array([[-pw / 2, -ph / 2, 0], [pw / 2, -ph / 2, 0], [pw / 2, ph / 2, 0], [-pw / 2, ph / 2, 0]]) @ R.T
+    dist = f * ph / (fill * H)          # page height fills about `fill` of the frame
+    pts3[:, 2] += dist
+    return np.stack([f * pts3[:, 0] / pts3[:, 2] + W / 2, f * pts3[:, 1] / pts3[:, 2] + H / 2], axis=1)
+
+
+def background(kind, size, seed=1):
+    W, H = size
+    rng = np.random.default_rng(seed)
+    if kind == "wood":
+        y = np.arange(H)[:, None]
+        grain = 18 * np.sin(y / 9.0 + 3 * np.sin(np.arange(W)[None, :] / 140.0))
+        base = np.stack([142 + grain, 96 + grain * 0.7, 60 + grain * 0.4], axis=-1)
+    elif kind == "cloth":
+        base = np.full((H, W, 3), (42, 46, 62), dtype=float)
+    else:  # white bedsheet: almost as bright as the paper
+        base = np.full((H, W, 3), (222, 222, 226), dtype=float)
+    base += rng.normal(0, 6, (H, W, 1))
+    return Image.fromarray(base.clip(0, 255).astype(np.uint8))
+
+
+def photo(kind="wood", size=(2000, 1500), shade=True, seed=1, src=None, **cam):
+    src = src or page()
+    corners = camera(*src.size, size=size, **cam)
+    coeffs = ps._coeffs(corners, [(0, 0), (src.width, 0), (src.width, src.height), (0, src.height)])
+    warped = src.transform(size, Image.PERSPECTIVE, coeffs, Image.BICUBIC)
+    mask = Image.new("L", src.size, 255).transform(size, Image.PERSPECTIVE, coeffs, Image.BILINEAR, fillcolor=0)
+    out = background(kind, size, seed)
+    out.paste(warped, (0, 0), mask)
+    a = np.asarray(out, dtype=float)
+    if shade:   # light falls off to one side, plus a soft phone shadow
+        W, H = size
+        xx, yy = np.meshgrid(np.linspace(0, 1, W), np.linspace(0, 1, H))
+        light = 1.05 - 0.35 * xx
+        light -= 0.25 * np.exp(-(((xx - 0.55) / 0.18) ** 2 + ((yy - 0.75) / 0.12) ** 2))
+        a *= light[..., None]
+    a += np.random.default_rng(seed).normal(0, 3, a.shape)
+    img = Image.fromarray(a.clip(0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.7))
+    W, H = size
+    return img, [(x / (W - 1), y / (H - 1)) for x, y in corners]
+
+
+def error(found, truth):
+    return max(abs(a - b) for p, q in zip(found, truth) for a, b in zip(p, q))
+
+
+@pytest.mark.parametrize("kind", ["wood", "cloth", "sheet"])
+def test_finds_the_page_on_any_desk(kind):
+    img, truth = photo(kind)
+    found = ps.find_page(img)
+    assert found is not None, kind
+    assert error(found, truth) < 0.015, (kind, found, truth)
+
+
+def test_finds_a_page_lying_sideways_and_upside_down():
+    for rz in (88.0, 176.0):
+        img, truth = photo("wood", rz=rz, fill=0.75)
+        found = ps.find_page(img)
+        assert found is not None and error(found, ps.order_corners(truth).tolist()) < 0.015, rz
+
+
+def test_page_filling_the_frame_is_never_cut():
+    """No desk in sight: the ruled table must not be mistaken for the page."""
+    crop = page().crop((60, 60, 1180, 1694)).resize((1125, 1500))
+    assert ps.find_page(crop) is None
+
+
+def test_page_partly_out_of_frame_is_left_whole():
+    img, _ = photo("wood", fill=1.2)
+    assert ps.find_page(img) is None
+
+
+def test_flatten_restores_the_a4_shape():
+    img, _ = photo("cloth", rx=28.0, ry=-14.0, rz=4.0, fill=0.7)
+    found = ps.find_page(img)
+    flat = ps.flatten(img, found)
+    assert abs(flat.width / flat.height - A4) / A4 < 0.04, flat.size
+
+
+def test_flatten_whole_photo_is_identity():
+    img = page()
+    assert ps.flatten(img, ps.WHOLE).size == img.size
+
+
+def test_even_light_whitens_shadows_but_keeps_printed_blocks():
+    src = page(dark_block=True)
+    a = np.asarray(src, dtype=float)
+    xx = np.linspace(0, 1, src.width)[None, :, None]
+    shaded = Image.fromarray((a * (1.0 - 0.45 * xx)).clip(0, 255).astype(np.uint8))   # right side 45 % darker
+    out = np.asarray(ps.even_light(shaded).convert("L"), dtype=float)
+    margin_left, margin_right = out[1650:1740, 30:90], out[1650:1740, src.width - 90:src.width - 30]
+    assert margin_left.mean() > 240 and margin_right.mean() > 240          # paper is white on both sides
+    assert out[250:550, 180:420].mean() < 150                               # the printed photo is not washed out
+    assert out[160:190, 110:900].min() < 80                                 # text stays dark
+
+
+def test_even_light_keeps_colour_only_when_there_is_some():
+    assert ps.even_light(page()).mode == "RGB"                             # blue stamp
+    plain = page().convert("L").convert("RGB")
+    assert ps.even_light(plain).mode == "L"
+
+
+def test_checks_flag_blur_dark_and_glare():
+    sharp = page()
+    assert ps.photo_checks(sharp) == {**ps.photo_checks(sharp), "blurry": False, "dark": False, "glare": False}
+    assert ps.photo_checks(sharp.filter(ImageFilter.GaussianBlur(3)))["blurry"]
+    dim = Image.fromarray((np.asarray(sharp, dtype=float) * 0.3).astype(np.uint8))
+    assert ps.photo_checks(dim)["dark"]
+    grey = Image.fromarray((np.asarray(sharp, dtype=float) * 0.8).astype(np.uint8))
+    ImageDraw.Draw(grey).ellipse((400, 500, 800, 800), fill=(255, 255, 255))
+    assert ps.photo_checks(grey)["glare"]
+
+
+def test_scan_end_to_end():
+    img, truth = photo("wood")
+    out, info = ps.scan(img)
+    assert info["found"] and not info["manual"] and error(info["corners"], truth) < 0.015
+    assert abs(out.width / out.height - A4) / A4 < 0.05
+    assert info["checks"]["blurry"] is False
+
+    manual = [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)]
+    _, info = ps.scan(img, manual)
+    assert info["manual"] and info["corners"] == [list(c) for c in manual] and info["auto"] is not None
+
+    out, info = ps.scan(page())        # already a clean page: kept whole
+    assert not info["found"] and info["corners"] == [list(c) for c in ps.WHOLE] and out.size == (1240, 1754)
+
+
+def test_corner_order():
+    pts = [(9, 1), (1, 9), (1, 1), (9, 9)]
+    assert ps.order_corners(pts).tolist() == [[1, 1], [9, 1], [9, 9], [1, 9]]
