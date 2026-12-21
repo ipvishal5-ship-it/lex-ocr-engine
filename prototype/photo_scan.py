@@ -5,6 +5,7 @@
     even_light    remove shadows and uneven light; text gets crisp, stamps and seals keep their colour
     photo_checks  blurry / glare / dark flags so the lawyer can retake the photo
     scan          all of the above
+    photos_to_pdf phone photos -> one PDF, one A4 page per photo in the given order (adds pypdf, BSD)
 
 Corners are (x, y) fractions of the photo's width and height, in the order top-left, top-right,
 bottom-right, bottom-left. Nothing here ever drops content on purpose: when the page edges are not found
@@ -12,11 +13,14 @@ with confidence, the whole photo is kept.
 """
 from __future__ import annotations
 
+import io
 import math
 from itertools import combinations
+from pathlib import Path
+from typing import Callable, Sequence
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 Corners = list[tuple[float, float]]
 WHOLE: Corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
@@ -31,6 +35,9 @@ MAX_SIDE = 3508            # output long side cap (A4 at 300 dpi)
 SHARP_MIN = 0.55           # blur: Laplacian peak / ink depth below this = blurry
 DARK_BELOW = 85            # paper median grey below this = too dark
 GLARE_SHARE = 0.012        # share of burnt-out pixels on an otherwise unburnt page = glare
+PDF_DPI = 200              # photos_to_pdf: page images kept at up to this resolution on A4
+PDF_JPEG_QUALITY = 80
+A4_PT = (595.2756, 841.8898)
 
 
 # ---------------------------------------------------------------- find the page
@@ -482,10 +489,86 @@ def scan(image: Image.Image, corners: Corners | None = None) -> tuple[Image.Imag
     }
 
 
+# ---------------------------------------------------------------- photos to PDF
+
+def _add_page(writer, page: Image.Image) -> None:
+    """One cleaned page on its own A4 sheet (landscape if the image is), whole, centred, at most PDF_DPI."""
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, EncodedStreamObject, NameObject, NumberObject
+    width, height = A4_PT if page.height >= page.width else A4_PT[::-1]
+    dpi = 72 * max(page.width / width, page.height / height)
+    if dpi > PDF_DPI:
+        s = PDF_DPI / dpi
+        page = page.resize((max(1, round(page.width * s)), max(1, round(page.height * s))), Image.LANCZOS)
+    scale = min(width / page.width, height / page.height)
+    w, h = page.width * scale, page.height * scale
+    data = io.BytesIO()
+    page.save(data, "JPEG", quality=PDF_JPEG_QUALITY, optimize=True)
+    image = EncodedStreamObject()
+    image.update({
+        NameObject("/Type"): NameObject("/XObject"),
+        NameObject("/Subtype"): NameObject("/Image"),
+        NameObject("/Width"): NumberObject(page.width),
+        NameObject("/Height"): NumberObject(page.height),
+        NameObject("/ColorSpace"): NameObject("/DeviceRGB" if page.mode == "RGB" else "/DeviceGray"),
+        NameObject("/BitsPerComponent"): NumberObject(8),
+        NameObject("/Filter"): NameObject("/DCTDecode"),
+    })
+    image._data = data.getvalue()
+    sheet = writer.add_blank_page(width=width, height=height)
+    sheet[NameObject("/Resources")] = DictionaryObject({
+        NameObject("/XObject"): DictionaryObject({NameObject("/Im0"): writer._add_object(image)})})
+    content = DecodedStreamObject()
+    content.set_data(f"q {w:.4f} 0 0 {h:.4f} {(width - w) / 2:.4f} {(height - h) / 2:.4f} cm /Im0 Do Q".encode("ascii"))
+    sheet[NameObject("/Contents")] = writer._add_object(content)
+
+
+def photos_to_pdf(photos: Sequence[str | Path], destination: str | Path,
+                  corners: Sequence[Corners | None] | None = None,
+                  progress: Callable[[str], None] | None = None) -> list[dict]:
+    """Scan each phone photo and put it on its own A4 page of one new PDF, in exactly the given order.
+
+    One page per photo: none is dropped, split or moved. corners[i] (None = find the page) sets photo i's page
+    by hand. Nothing is written unless every photo worked, and an existing file is never replaced.
+    Returns one report per page: photo name, whether the page edges were found, and retake hints."""
+    from pypdf import PdfReader, PdfWriter
+    from pdf_workflow import _save
+    paths = [Path(p) for p in photos]
+    destination = Path(destination)
+    if not paths:
+        raise ValueError("At least one photo is required")
+    if corners is not None and len(corners) != len(paths):
+        raise ValueError("Give one corners entry per photo (None to find the page)")
+    if destination.suffix.lower() != ".pdf":
+        raise ValueError("The output must be a .pdf file")
+    if destination.resolve() in {p.resolve() for p in paths}:
+        raise ValueError("The output must differ from every photo")
+    if destination.exists():
+        raise FileExistsError(f"Refusing to overwrite {destination}")
+    writer = PdfWriter()
+    reports = []
+    for number, path in enumerate(paths, 1):
+        if progress:
+            progress(f"[photos] {number}/{len(paths)} {path.name}")
+        try:
+            with Image.open(path) as src:
+                photo = ImageOps.exif_transpose(src).convert("RGB")      # phones store the turn in EXIF
+        except Exception as error:
+            raise ValueError(f"{path.name}: not a readable photo: {error}") from error
+        page, info = scan(photo, corners[number - 1] if corners else None)
+        _add_page(writer, page)
+        writer.add_outline_item(path.stem, number - 1)
+        reports.append({"page": number, "photo": path.name, **info})
+    _save(writer, destination)
+    written = len(PdfReader(destination).pages)
+    if written != len(paths):
+        destination.unlink()
+        raise RuntimeError(f"Expected {len(paths)} pages but wrote {written}; nothing was kept")
+    return reports
+
+
 if __name__ == "__main__":  # python photo_scan.py photo.jpg [out.png]
     import sys
     with Image.open(sys.argv[1]) as src:
-        from PIL import ImageOps
         page, info = scan(ImageOps.exif_transpose(src))
     page.save(sys.argv[2] if len(sys.argv) > 2 else "scanned.png")
     print(info)

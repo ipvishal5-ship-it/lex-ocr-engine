@@ -3,10 +3,15 @@
 Run: python -m pytest -q test_photo_scan.py   (no real papers anywhere: this repo is public)
 """
 import math
+import subprocess
+import sys
+from pathlib import Path
 
 import numpy as np
+import pypdfium2 as pdfium
 import pytest
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from pypdf import PdfReader
 
 import photo_scan as ps
 
@@ -224,3 +229,71 @@ def test_a_shadow_does_not_hide_writing_beyond_a_side():
     half = np.array([tl, tr, tr + 0.6 * (br - tr), tl + 0.6 * (bl - tl)])
     assert ps._cuts_text(half, grey, closed, sat)
     assert not ps._cuts_text(np.array([tl, tr, br, bl]), grey, closed, sat)
+
+
+def test_photos_to_pdf_one_a4_page_per_photo_in_the_given_order(tmp_path):
+    """Names sort differently from the order given: the order given wins. A landscape photo with no page
+    in it is kept whole on a landscape sheet."""
+    shots = [photo("wood")[0], background("cloth", (1200, 800)), photo("cloth", rz=4.0, seed=3)[0]]
+    names = ["c_first", "a_second", "b_third"]
+    paths = []
+    for name, shot in zip(names, shots):
+        paths.append(tmp_path / f"{name}.jpg")
+        shot.save(paths[-1], quality=92)
+    out = tmp_path / "bundle.pdf"
+    reports = ps.photos_to_pdf(paths, out)
+    reader = PdfReader(out)
+    assert len(reader.pages) == 3
+    assert [item.title for item in reader.outline] == names
+    assert [(round(float(p.mediabox.width)), round(float(p.mediabox.height))) for p in reader.pages] == \
+        [(595, 842), (842, 595), (595, 842)]
+    assert [r["photo"] for r in reports] == [f"{n}.jpg" for n in names]
+    assert [r["page"] for r in reports] == [1, 2, 3]
+    assert [r["found"] for r in reports] == [True, False, True]
+
+
+def test_photos_to_pdf_follows_the_phones_exif_turn(tmp_path):
+    upright = page().resize((620, 877))
+    ImageDraw.Draw(upright).rectangle((10, 10, 90, 90), fill=(0, 0, 0))     # mark the top-left corner
+    exif = Image.Exif()
+    exif[0x0112] = 6                       # stored on its side: turn 90 degrees clockwise to view
+    shot = tmp_path / "turned.jpg"
+    upright.transpose(Image.Transpose.ROTATE_90).save(shot, exif=exif)
+    out = tmp_path / "out.pdf"
+    ps.photos_to_pdf([shot], out)
+    pdf = pdfium.PdfDocument(out)
+    rendered = np.asarray(pdf[0].render(scale=0.5).to_pil().convert("L"), dtype=float)
+    pdf.close()
+    h, w = rendered.shape
+    assert h > w                                             # portrait
+    assert rendered[: h // 12, : w // 8].mean() < rendered[-h // 12:, -w // 8:].mean() - 40   # mark at top-left
+
+
+def test_photos_to_pdf_writes_nothing_on_a_bad_photo_and_never_overwrites(tmp_path):
+    good = tmp_path / "good.jpg"
+    page().resize((620, 877)).save(good)
+    bad = tmp_path / "bad.jpg"
+    bad.write_bytes(b"not a photo")
+    out = tmp_path / "out.pdf"
+    with pytest.raises(ValueError, match="bad.jpg"):
+        ps.photos_to_pdf([good, bad], out)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["bad.jpg", "good.jpg"]     # no PDF, no temp file
+    with pytest.raises(ValueError):
+        ps.photos_to_pdf([good], tmp_path / "out.png")
+    with pytest.raises(ValueError):
+        ps.photos_to_pdf([good], out, corners=[None, None])
+    ps.photos_to_pdf([good], out)
+    before = out.read_bytes()
+    with pytest.raises(FileExistsError):
+        ps.photos_to_pdf([good], out)
+    assert out.read_bytes() == before
+
+
+def test_cli_photos(tmp_path):
+    shot = tmp_path / "shot.jpg"
+    photo("cloth")[0].save(shot, quality=92)
+    out = tmp_path / "out.pdf"
+    result = subprocess.run([sys.executable, "cli.py", "photos", str(out), str(shot)], cwd=Path(ps.__file__).parent,
+                            capture_output=True, text=True, check=True)
+    assert "page 1: shot.jpg: page edges found" in result.stdout
+    assert len(PdfReader(out).pages) == 1

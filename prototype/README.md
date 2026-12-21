@@ -36,11 +36,14 @@ python cli.py ocr input.pdf searchable-hindi.pdf --language eng+hin --tessdata /
 python cli.py ocr input.pdf searchable-marathi.pdf --language eng+mar --tessdata /path/to/tessdata
 python cli.py --help
 python cli.py compact searchable.pdf searchable-compact.pdf
+python cli.py photos bundle.pdf photo1.jpg photo2.jpg photo3.jpg
 ```
 
 It passes through pages with at least 30 extractable characters and OCRs the others, fails on encrypted files, and refuses to overwrite output. OCR failure stops the job rather than silently dropping pages. It creates a temporary PDF in the output folder and publishes it with a non-overwriting rename on Windows or a hard link elsewhere. It does not modify the input. Run `python test_prototype.py` to check rendered pixels and text placement on generated scans.
 
 Use the bilingual settings above as starting points for Hindi or Marathi documents containing English labels and Latin digits. Both language packs must be in the selected folder. Keep language order explicit per job until the settings have been checked on representative documents.
+
+`photos` turns phone photos into one PDF with one A4 page per photo, in the order given: it finds each page in its photo, undoes the camera angle and evens out the light (`photo_scan.py`). When a page's edges are not found with confidence, that photo is kept whole. It prints retake hints (blurry, glare, dark) for each page, refuses to overwrite a file and writes nothing if any photo cannot be read. Run `ocr` on the result to make it searchable. Thresholds are tuned on synthetic photos and still need checking on real phone photos.
 
 The CLI also offers merge, split, compress, cover, paginate and stamp commands. Cover titles are ASCII only. Pagination and stamping still reject rotated or cropped pages. Split uses page counts and may leave already-written parts if a later part fails. Compression is limited to content streams. The 30-character heuristic can skip pages containing both digital text and scanned content. Existing PDF bookmarks, metadata, signatures, annotations and form behavior still need verification. See [sample comparison](../SAMPLE-COMPARISON.md) for test results and language limitations.
 
