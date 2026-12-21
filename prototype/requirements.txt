@@ -3,3 +3,4 @@ pypdf>=5,<8
 Pillow>=10,<14
 reportlab>=4,<6
 pikepdf>=10.18.3,<11
+numpy>=2,<3
