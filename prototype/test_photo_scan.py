@@ -2,6 +2,7 @@
 
 Run: python -m pytest -q test_photo_scan.py   (no real papers anywhere: this repo is public)
 """
+import csv
 import math
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import pytest
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from pypdf import PdfReader
 
+import photo_report
 import photo_scan as ps
 
 A4 = 1 / math.sqrt(2)
@@ -297,3 +299,40 @@ def test_cli_photos(tmp_path):
                             capture_output=True, text=True, check=True)
     assert "page 1: shot.jpg: page edges found" in result.stdout
     assert len(PdfReader(out).pages) == 1
+
+
+def test_find_page_explains_its_answer():
+    why = {}
+    assert ps.find_page(photo("wood")[0], why) is not None
+    assert why["found_by"] == "strong" and why["reason"] == "found"
+    assert why["side_support"] >= ps.MIN_SIDE_SUPPORT and why["contrast"] >= ps.MIN_SIDE_CONTRAST
+    assert why["lines_faint"] is None                       # the faint pass was not needed
+    why = {}
+    assert ps.find_page(photo("sheet", seed=7002, rx=-2.7, ry=11.7, rz=-12.0, fill=0.6)[0], why) is not None
+    assert why["found_by"] == "faint"
+    why = {}
+    assert ps.find_page(photo("wood", fill=1.2)[0], why) is None
+    assert why["found_by"] == "" and why["reason"] in (
+        "no straight edges", "no page-shaped quad", "every quad would cut writing", "sides not on clear edges")
+
+
+def test_photo_report(tmp_path):
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    background("wood", (800, 600)).save(photos / "a_desk.png")
+    photo("cloth")[0].save(photos / "b_page.jpg", quality=92)
+    (photos / "c_broken.jpg").write_bytes(b"not a photo")
+    (photos / "notes.txt").write_text("not a photo either")
+    out = tmp_path / "report"
+    assert photo_report.main([str(photos), str(out), "--overlays", "--hide-names"]) == 0
+    with open(out / "report.csv", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [r["no"] for r in rows] == ["1", "2", "3"] and all(r["file"] == "" for r in rows)
+    assert [r["found"] for r in rows] == ["False", "True", ""]
+    assert rows[0]["reason"] and rows[1]["reason"] == "found" and rows[2]["reason"] == "unreadable"
+    assert sorted(p.name for p in out.iterdir()) == ["001_overlay.jpg", "002_overlay.jpg", "report.csv"]
+    assert sorted(p.name for p in photos.iterdir()) == ["a_desk.png", "b_page.jpg", "c_broken.jpg", "notes.txt"]
+    assert photo_report.main([str(photos), str(out)]) == 2                        # never reuses a report folder
+    assert photo_report.main([str(photos), str(photos / "report")]) == 2          # never inside the photos
+    (tmp_path / "repo" / ".git").mkdir(parents=True)
+    assert photo_report.main([str(photos), str(tmp_path / "repo" / "report")]) == 2   # never in a git checkout

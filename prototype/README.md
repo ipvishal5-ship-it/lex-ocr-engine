@@ -45,6 +45,14 @@ Use the bilingual settings above as starting points for Hindi or Marathi documen
 
 `photos` turns phone photos into one PDF with one A4 page per photo, in the order given: it finds each page in its photo, undoes the camera angle and evens out the light (`photo_scan.py`). When a page's edges are not found with confidence, that photo is kept whole. It prints retake hints (blurry, glare, dark) for each page, refuses to overwrite a file and writes nothing if any photo cannot be read. Run `ocr` on the result to make it searchable. Thresholds are tuned on synthetic photos and still need checking on real phone photos.
 
+To check the scanner on real phone photos, put them in a folder outside this repository and run:
+
+```
+python photo_report.py path/to/photos path/to/new-report-folder --hide-names
+```
+
+It writes `report.csv`, one row per photo with numbers only: whether the page was found, the seconds taken, how sure it was, why a page was missed, and the retake hints. With `--hide-names` the CSV holds no file names and no picture content, so it can be shared to tune the scanner. Add `--overlays` to also save a small copy of each photo with the page found drawn in green (red frame: whole photo kept); those show the paper, so keep them to yourself. The report folder must be new and outside both the photo folder and any git checkout. Photos are only read.
+
 The CLI also offers merge, split, compress, cover, paginate and stamp commands. Cover titles are ASCII only. Pagination and stamping still reject rotated or cropped pages. Split uses page counts and may leave already-written parts if a later part fails. Compression is limited to content streams. The 30-character heuristic can skip pages containing both digital text and scanned content. Existing PDF bookmarks, metadata, signatures, annotations and form behavior still need verification. See [sample comparison](../SAMPLE-COMPARISON.md) for test results and language limitations.
 
 `compact` uses pikepdf to remove unreferenced resources and rewrite the PDF without resampling its images. It rejects files containing a PDF signature byte-range marker and refuses to overwrite a file. Its effect depends on the PDF. Review pikepdf's MPL-2.0 license and the licenses of its bundled libraries before distribution.

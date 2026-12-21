@@ -305,8 +305,9 @@ def _cuts_text(p: np.ndarray, grey, closed, sat) -> bool:
     return False
 
 
-def _quads(lines, maps, w: int, h: int) -> list[tuple[float, float, np.ndarray]]:
-    """Every well-shaped quad of two roughly parallel line pairs whose sides lie on real edges: (area, support, corners)."""
+def _quads(lines, maps, w: int, h: int, why: dict | None = None) -> list[tuple[float, float, np.ndarray]]:
+    """Every well-shaped quad of two roughly parallel line pairs whose sides lie on real edges: (area, support, corners).
+    why, if given, gets the count of well-shaped quads and the best one refused for its edges (for tuning)."""
     pairs = [(a, b) for a, b in combinations(lines, 2) if _angle_gap(a[1], b[1]) <= 25]
     tol = 0.01 * max(w, h)
     out = []
@@ -326,16 +327,25 @@ def _quads(lines, maps, w: int, h: int) -> list[tuple[float, float, np.ndarray]]
         if area < MIN_AREA * w * h or not _well_shaped(p):
             continue
         sup, strength = _support(p, maps)
+        contrast = min(strength) / max(max(strength), 1e-9)
         # The page lies on one desk, so its four borders show much the same contrast: a side far fainter than
         # the others lies on wood grain or a shadow line, not on the border.
-        if (min(sup) >= MIN_SIDE_SUPPORT and sum(sup) / 4 >= MIN_MEAN_SUPPORT
-                and min(strength) >= MIN_SIDE_CONTRAST * max(strength)):
+        if min(sup) >= MIN_SIDE_SUPPORT and sum(sup) / 4 >= MIN_MEAN_SUPPORT and contrast >= MIN_SIDE_CONTRAST:
             out.append((area, sum(sup), p))
+        elif why is not None and min(sup) > why.get("miss_side_support", -1.0):
+            why.update(miss_side_support=round(min(sup), 3), miss_mean_support=round(sum(sup) / 4, 3),
+                       miss_contrast=round(contrast, 3))
+        if why is not None:
+            why["shaped_quads"] = why.get("shaped_quads", 0) + 1
     return out
 
 
-def find_page(image: Image.Image) -> Corners | None:
-    """The page's four corners as fractions of the photo, or None when they cannot be found with confidence."""
+def find_page(image: Image.Image, why: dict | None = None) -> Corners | None:
+    """The page's four corners as fractions of the photo, or None when they cannot be found with confidence.
+
+    why, if given, is filled with numbers that explain the answer, for tuning on real photos: lines and quads
+    per pass, which pass found the page, the found page's weakest side, or for a miss the reason and the
+    best quad refused for its edges. It holds no picture content."""
     image = image.convert("RGB")
     scale = min(1.0, WORK / max(image.size))
     small = image.resize((max(8, round(image.width * scale)), max(8, round(image.height * scale))), Image.BILINEAR)
@@ -343,10 +353,14 @@ def find_page(image: Image.Image) -> Corners | None:
     edge, faint, ang, gx, gy, mag, grey, closed, sat = _edges(small)
     maps = _near_maps(faint, ang, mag)
     tried: list[np.ndarray] = []
+    why = {} if why is None else why
+    why.update(found_by="", lines_strong=0, lines_faint=None, quads_strong=0, quads_faint=None, cut_text=0)  # faint pass: None = not run
     # Sides are proposed from strong edges; from faint ones only when that finds no page (a border lying in a
     # shadow on a white bedsheet is faint all along). Every quad passes the same checks either way.
-    for source in (edge, faint):
-        quads = _quads(_lines(source, gx, gy, mag), maps, w, h)
+    for name, source in (("strong", edge), ("faint", faint)):
+        lines = _lines(source, gx, gy, mag)
+        quads = _quads(lines, maps, w, h, why)
+        why[f"lines_{name}"], why[f"quads_{name}"] = len(lines), len(quads)
         # Largest first: the outer page border beats a table box printed on it, so nothing printed is cut off.
         for _, _, p in sorted(quads, key=lambda c: (round(c[0] / (w * h), 2), c[1]), reverse=True):
             if any(np.abs(p - q).max() < 0.5 for q in tried):     # the faint pass finds the strong pass's quads again
@@ -356,7 +370,14 @@ def find_page(image: Image.Image) -> Corners | None:
             p[:, 0] = p[:, 0].clip(0, w - 1)
             p[:, 1] = p[:, 1].clip(0, h - 1)
             if not _cuts_text(p, grey, closed, sat):
+                sup, strength = _support(p, maps)
+                why.update(found_by=name, reason="found", side_support=round(min(sup), 3),
+                           mean_support=round(sum(sup) / 4, 3), contrast=round(min(strength) / max(max(strength), 1e-9), 3))
                 return [(round(float(x) / (w - 1), 4), round(float(y) / (h - 1), 4)) for x, y in p]
+            why["cut_text"] += 1
+    why["reason"] = ("no straight edges" if not why["lines_faint"] else
+                     "no page-shaped quad" if not why.get("shaped_quads") else
+                     "every quad would cut writing" if why["cut_text"] else "sides not on clear edges")
     return None
 
 
