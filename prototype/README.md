@@ -45,6 +45,14 @@ Use the bilingual settings above as starting points for Hindi or Marathi documen
 
 `photos` turns phone photos into one PDF with one A4 page per photo, in the order given: it finds each page in its photo, undoes the camera angle and evens out the light (`photo_scan.py`). When a page's edges are not found with confidence, that photo is kept whole. It prints retake hints (blurry, glare, dark) for each page, refuses to overwrite a file and writes nothing if any photo cannot be read. Run `ocr` on the result to make it searchable. Thresholds are tuned on synthetic photos and still need checking on real phone photos.
 
+**Prepare a case** also writes `Check before filing.html` beside the finished files. It lists only the pages a person should open, with links: weak OCR, no searchable text, blurry, too dark, blank, or the same page twice. It also lists what must be fixed: a page count that differs from the originals, a file over the size or page limit, and index page numbers that do not match where the documents are. Checks that could not run are named. To check any finished files:
+
+```
+python cli.py check report.html part1.pdf part2.pdf --originals 1.pdf 2.pdf --max-mb 20
+```
+
+It only reads the PDFs, and exits with 1 when something must be fixed. OCR confidence is available only from **Prepare a case**, which has the scores from its own OCR step. The confidence limit (90) and the other thresholds in `filing_check.py` come from synthetic English, Hindi and Marathi pages and need checking on real scans. It cannot detect swapped pages, or a sheet scanned twice unless both copies are identical. Court limits differ and change, so confirm the limit for each filing.
+
 To check the scanner on real phone photos, put them in a folder outside this repository and run:
 
 ```

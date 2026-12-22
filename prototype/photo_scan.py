@@ -473,7 +473,7 @@ def photo_checks(image: Image.Image) -> dict:
     if grey.width > 1000:
         grey = grey.resize((1000, max(1, round(1000 * grey.height / grey.width))), Image.BOX)
     g = np.asarray(grey, dtype=np.float32)
-    closed = np.asarray(grey.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(5)), dtype=np.float32)
+    closed = -_dilate(-_dilate(g))          # 5x5 max, then 5x5 min: dark strokes gone
     depth = closed - g
     ink = depth > 18          # blurred text loses depth fast; noise stays under ~10
     median = float(np.median(g))
