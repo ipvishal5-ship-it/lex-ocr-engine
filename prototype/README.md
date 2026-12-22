@@ -32,8 +32,8 @@ Install Python dependencies from requirements.txt in a separate virtual environm
 
 ```
 python ocr_prototype.py input.pdf new-output.pdf --tesseract tesseract --language eng --dpi 300
-python cli.py ocr input.pdf searchable-hindi.pdf --language eng+hin --tessdata /path/to/tessdata
-python cli.py ocr input.pdf searchable-marathi.pdf --language eng+mar --tessdata /path/to/tessdata
+python cli.py ocr input.pdf searchable-hindi.pdf --language eng+hin+mar --tessdata /path/to/tessdata
+python cli.py ocr input.pdf searchable-marathi.pdf --language eng+hin+mar --tessdata /path/to/tessdata
 python cli.py --help
 python cli.py compact searchable.pdf searchable-compact.pdf
 python cli.py photos bundle.pdf photo1.jpg photo2.jpg photo3.jpg
@@ -41,7 +41,15 @@ python cli.py photos bundle.pdf photo1.jpg photo2.jpg photo3.jpg
 
 It passes through pages with at least 30 extractable characters and OCRs the others, fails on encrypted files, and refuses to overwrite output. OCR failure stops the job rather than silently dropping pages. It creates a temporary PDF in the output folder and publishes it with a non-overwriting rename on Windows or a hard link elsewhere. It does not modify the input. Run `python test_prototype.py` to check rendered pixels and text placement on generated scans.
 
-Use the bilingual settings above as starting points for Hindi or Marathi documents containing English labels and Latin digits. Both language packs must be in the selected folder. Keep language order explicit per job until the settings have been checked on representative documents.
+Use `eng+hin+mar` for any document that may hold Hindi or Marathi, with English first. In the synthetic benchmark it was best or level for all three languages. Hindi alone, or Hindi before English, read only about a quarter of ordinary digits correctly, because Tesseract takes them for Hindi letters. The order you give is used as it is. All the language packs must be in the selected folder. **Prepare a case** and the desktop app now start with all three when the packs are there.
+
+Each page is slightly smoothed before OCR, which joins the broken strokes of photocopies. Only the temporary picture Tesseract reads is smoothed; the page in the PDF never changes.
+
+**Numbers need care.** On synthetic photocopies about a third of dates, amounts and case numbers were still wrong in the search text, and some looked perfectly normal. The filing check notes the numbers OCR was unsure of, but not every wrong one. Always copy a number from the page, not from the search text. To repeat the measurement or compare settings:
+
+```
+python ocr_benchmark.py --settings eng+mar eng+hin+mar
+```
 
 `photos` turns phone photos into one PDF with one A4 page per photo, in the order given: it finds each page in its photo, undoes the camera angle and evens out the light (`photo_scan.py`). When a page's edges are not found with confidence, that photo is kept whole. It prints retake hints (blurry, glare, dark) for each page, refuses to overwrite a file and writes nothing if any photo cannot be read. Run `ocr` on the result to make it searchable. Thresholds are tuned on synthetic photos and still need checking on real phone photos.
 

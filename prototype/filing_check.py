@@ -5,7 +5,7 @@
 Reads the finished PDFs and changes nothing. Each finding has a level:
     fix   the bundle is wrong or would be refused (page missing, file too big, wrong page number in the index)
     look  a person should open this page (weak OCR, no searchable text, blurry, dark, blank, repeated)
-    note  usually harmless (paper that is not A4)
+    note  usually harmless (paper that is not A4, numbers the search text may have wrong)
 Checks that could not run are listed as "not checked", never passed silently. A clean report means these
 checks found nothing, not that the bundle is right: it cannot tell whether two pages were swapped.
 """
@@ -37,7 +37,7 @@ CHECKS = {
     "file": "File cannot be opened", "size": "File too big", "length": "Too many pages in one file",
     "count": "Page count does not match the originals", "index": "Index page numbers", "text": "Not searchable",
     "confidence": "Text may be misread", "blurry": "Blurry", "dark": "Too dark", "blank": "Blank page",
-    "repeat": "Same page twice", "paper": "Not A4",
+    "repeat": "Same page twice", "numbers": "Copy these numbers from the page, not from the search text", "paper": "Not A4",
 }
 
 
@@ -102,13 +102,15 @@ def _index_numbers(path: Path, info: dict) -> dict[int, tuple[int, int | None]]:
 
 
 def check_bundle(parts: Sequence[Path], *, originals: Sequence[Path] | None = None, cover_pages: int = 0,
-                 confidence: dict[int, float | None] | None = None, content: Path | None = None,
+                 confidence: dict[int, float | None] | None = None, weak_numbers: dict[int, list[str]] | None = None,
+                 content: Path | None = None,
                  max_mb: float = 0, max_pages: int = 0, first_number: int = 1, unnumbered: int = 0,
                  min_confidence: float = MIN_CONFIDENCE, progress: Callable[[int, int, str], None] | None = None) -> dict:
     """Check the finished files, given in filing order.
 
     originals     the papers that went in, in order: enables the page count and names the documents for the index
     confidence    what ocr_prototype.convert returned: {bundle page: mean word confidence or None}
+    weak_numbers  what convert filled in: {bundle page: numbers OCR was unsure of}
     content       the same bundle before numbers and seal were added; pages are judged from it, because a seal
                   on a blank page would hide that it is blank
     first_number, unnumbered    the start and skip given to paginate
@@ -196,6 +198,10 @@ def check_bundle(parts: Sequence[Path], *, originals: Sequence[Path] | None = No
             add("look", "text", "Little or no searchable text: a picture, a very short page, or OCR could not read it", number)
         elif score is not None and score < min_confidence:
             add("look", "confidence", f"OCR confidence {score:.0f} of 100", number)
+        weak = (weak_numbers or {}).get(number)
+        if weak:
+            more = f" and {len(weak) - 8} more" if len(weak) > 8 else ""
+            add("note", "numbers", f"OCR was unsure of: {'; '.join(weak[:8])}{more}", number)
         for flag in ("blurry", "dark"):
             if look["quality"] and look["quality"][flag]:
                 add("look", flag, "Scan again if you can", number)

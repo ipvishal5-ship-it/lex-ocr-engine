@@ -31,7 +31,7 @@ class CaseOptions:
     pages_per_part: int = 42
     max_mb: float = 4.5
     seal: Path | None = None
-    language: str = 'eng+mar'
+    language: str = 'eng+hin+mar'
     dpi: int = 300
     tesseract: str = 'tesseract'
     tessdata: Path | None = None
@@ -114,12 +114,13 @@ def prepare_case(options: CaseOptions, progress: Callable[[str], None] = lambda 
             progress('Adding a simple title page')
             current = cover(current, work / '02-cover.pdf', name)
             warnings.append('The cover is a simple title page, not the original indexed contents page.')
-        confidence = None
+        confidence, weak_numbers = None, {}
         if options.ocr:
             progress('Making scans searchable (OCR)')
             target = work / '03-ocr.pdf'
             confidence = convert(current, target, options.tesseract, options.language, options.dpi, options.tessdata,
-                    page_timeout=options.page_timeout, progress=page_progress, workers=options.workers)
+                    page_timeout=options.page_timeout, progress=page_progress, workers=options.workers,
+                    weak_numbers=weak_numbers)
             current = target
         content = current          # before numbers and seal, which would hide a blank page
         if options.paginate:
@@ -154,6 +155,7 @@ def prepare_case(options: CaseOptions, progress: Callable[[str], None] = lambda 
             progress('Checking the finished files')
             try:
                 result = check_bundle(staged, originals=files, cover_pages=int(options.cover), confidence=confidence,
+                                      weak_numbers=weak_numbers,
                                       content=content, max_mb=options.max_mb,
                                       max_pages=options.pages_per_part if options.split else 0, progress=page_progress)
                 report = write_html(result, work / 'Check before filing.html', f'Check before filing: {name}')
