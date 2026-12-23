@@ -3,10 +3,14 @@ import argparse
 from pathlib import Path
 from ocr_prototype import MAX_OCR_WORKERS, convert
 from pdf_workflow import compact, compress, cover, merge, paginate, split, stamp
+from photo_scan import photos_to_pdf
 
 parser = argparse.ArgumentParser(description=__doc__)
 commands = parser.add_subparsers(dest="command", required=True)
 p = commands.add_parser("merge")
+p.add_argument("output", type=Path)
+p.add_argument("inputs", nargs="+", type=Path)
+p = commands.add_parser("photos", help="Phone photos -> one PDF, one cleaned A4 page per photo, in the order given")
 p.add_argument("output", type=Path)
 p.add_argument("inputs", nargs="+", type=Path)
 p = commands.add_parser("split")
@@ -35,6 +39,12 @@ for name in ("compact", "compress", "paginate", "cover", "stamp", "ocr"):
 args = parser.parse_args()
 if args.command == "merge":
     print(merge(args.inputs, args.output))
+elif args.command == "photos":
+    for r in photos_to_pdf(args.inputs, args.output):
+        hints = [name for name in ("blurry", "glare", "dark") if r["checks"][name]]
+        print(f"page {r['page']}: {r['photo']}: " + ("page edges found" if r["found"] else "edges not sure, whole photo kept")
+              + (f"; retake? {', '.join(hints)}" if hints else ""))
+    print(args.output)
 elif args.command == "split":
     for path in split(args.source, args.output_dir, args.pages):
         print(path)
