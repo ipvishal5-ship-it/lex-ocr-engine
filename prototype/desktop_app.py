@@ -16,6 +16,13 @@ from case_workflow import CaseOptions, collect_inputs, prepare_case
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_TESSDATA = Path.home() / 'Documents' / 'Kairologic_lex' / 'ocr' / 'phase0' / 'tessdata'
+
+
+def default_language(tessdata: Path = DEFAULT_TESSDATA) -> str:
+    """English first, then whichever of Hindi and Marathi is in the language folder."""
+    return '+'.join(['eng'] + [lang for lang in ('hin', 'mar') if (tessdata / f'{lang}.traineddata').is_file()])
+
+
 DEFAULT_TESSERACT = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'Tesseract-OCR' / 'tesseract.exe'
 OPERATIONS = ('Merge', 'OCR', 'Compress', 'Page numbers', 'Stamp', 'Split', 'Cover', 'Compact')
 DESCRIPTIONS = {
@@ -94,7 +101,7 @@ class DesktopApp(tk.Tk):
         self.values = {
             'tesseract': tk.StringVar(value=str(DEFAULT_TESSERACT) if DEFAULT_TESSERACT.exists() else (shutil.which('tesseract') or 'tesseract')),
             'tessdata': tk.StringVar(value=str(DEFAULT_TESSDATA) if DEFAULT_TESSDATA.is_dir() else ''),
-            'language': tk.StringVar(value='eng+mar' if DEFAULT_TESSDATA.is_dir() else 'eng'),
+            'language': tk.StringVar(value=default_language()),
             'dpi': tk.StringVar(value='300'), 'pages_per_part': tk.StringVar(value='10'),
             'page_timeout': tk.StringVar(value='600'),
             'workers': tk.StringVar(value=str(DEFAULT_DESKTOP_WORKERS)),

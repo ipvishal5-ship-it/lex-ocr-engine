@@ -6,16 +6,21 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import closing
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 from time import perf_counter
 from typing import Callable
 
+from PIL import ImageFilter
 import pypdfium2 as pdfium
 from pypdf import PageObject, PdfReader, PdfWriter, Transformation
 
 MAX_OCR_WORKERS = 6
 DEFAULT_DESKTOP_WORKERS = min(4, os.cpu_count() or 1)
+# Measured with ocr_benchmark.py on synthetic Hindi, Marathi and English pages; re-check on real scans.
+SMOOTHING = 1.0 / 300        # blur of the picture OCR reads, in inches: joins the broken strokes of photocopies
+WEAK_NUMBER = 80             # a word holding digits that scores below this may be a different number on the paper
 PageProgress = Callable[[int, int, str], None]
 Point = tuple[float, float]
 BitmapAxes = tuple[Point, Point, Point]
@@ -24,7 +29,8 @@ BitmapAxes = tuple[Point, Point, Point]
 def _render_scan(document: pdfium.PdfDocument, index: int, image_path: Path, dpi: int) -> BitmapAxes:
     with closing(document[index]) as page, closing(page.render(scale=dpi / 72)) as bitmap:
         with bitmap.to_pil() as image:
-            image.save(image_path, dpi=(dpi, dpi))
+            # Only this temporary picture is smoothed. The page in the output PDF is never touched.
+            image.filter(ImageFilter.GaussianBlur(SMOOTHING * dpi)).save(image_path, dpi=(dpi, dpi))
         # Map the OCR bitmap's axes back through the original crop and rotation.
         coordinates = bitmap.get_posconv(page)
         return (
@@ -48,18 +54,26 @@ def _recognize_scan(command: list[str], environment: dict[str, str], timeout: in
     return perf_counter() - started
 
 
-def _confidence(tsv_path: Path) -> float | None:
-    """Mean Tesseract word confidence (0-100) for one page; None when no words were found (blank or picture page)."""
-    scores = []
+def _read_words(tsv_path: Path) -> list[tuple[str, float]]:
+    """(word, confidence 0-100) for every word Tesseract scored on one page."""
+    words = []
     for line in tsv_path.read_text(encoding="utf-8", errors="replace").splitlines()[1:]:
         cells = line.split("\t")
         if len(cells) == 12 and cells[0] == "5" and cells[11].strip():
             try:
-                scores.append(float(cells[10]))
+                words.append((cells[11].strip(), float(cells[10])))
             except ValueError:
                 pass
-    scores = [c for c in scores if c >= 0]
-    return round(sum(scores) / len(scores), 1) if scores else None
+    return [(text, score) for text, score in words if score >= 0]
+
+
+def _confidence(words: list[tuple[str, float]]) -> float | None:
+    """Mean word confidence for one page; None when no words were found (blank or picture page)."""
+    return round(sum(score for _, score in words) / len(words), 1) if words else None
+
+
+def _weak_numbers(words: list[tuple[str, float]]) -> list[str]:
+    return [text for text, score in words if score < WEAK_NUMBER and re.search(r"\d", text)]
 
 
 def _add_text_layer(target: PageObject, layer_path: Path, corners: BitmapAxes, page: int) -> None:
@@ -87,6 +101,7 @@ def convert(
     tessdata: Path | None = None,
     *,
     timings: dict | None = None,
+    weak_numbers: dict[int, list[str]] | None = None,
     page_timeout: int = 600,
     progress: PageProgress | None = None,
     workers: int = 1,
@@ -94,6 +109,7 @@ def convert(
     """Publish OCR in source order. Recognition timings sum the workers' durations.
 
     Returns {1-based page: mean word confidence} for every page that was OCR'd.
+    weak_numbers, when given, is filled with {1-based page: numbers OCR was unsure of}.
     """
     source, output = source.resolve(), output.resolve()
     if source == output or output.exists():
@@ -150,7 +166,10 @@ def convert(
                 layer_path.unlink()
                 tsv = layer_path.with_suffix(".tsv")
                 if tsv.exists():
-                    confidence[index + 1] = _confidence(tsv)
+                    words = _read_words(tsv)
+                    confidence[index + 1] = _confidence(words)
+                    if weak_numbers is not None and _weak_numbers(words):
+                        weak_numbers[index + 1] = _weak_numbers(words)
                     tsv.unlink()
                 phase["overlay_seconds"] += perf_counter() - started
                 phase["ocr_pages"] += 1

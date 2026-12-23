@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from typing import Callable
 
 from pypdf import PdfReader
+from filing_check import check_bundle, summary, write_html
 from ocr_prototype import MAX_OCR_WORKERS, convert
 from pdf_workflow import _page_size, check_stamp_clear, compact, cover, merge, paginate, split, split_to_limit, stamp
 
@@ -30,12 +31,13 @@ class CaseOptions:
     pages_per_part: int = 42
     max_mb: float = 4.5
     seal: Path | None = None
-    language: str = 'eng+mar'
+    language: str = 'eng+hin+mar'
     dpi: int = 300
     tesseract: str = 'tesseract'
     tessdata: Path | None = None
     page_timeout: int = 600
     workers: int = 1
+    check: bool = True
 
 
 def collect_inputs(folder: Path) -> list[Path]:
@@ -112,12 +114,15 @@ def prepare_case(options: CaseOptions, progress: Callable[[str], None] = lambda 
             progress('Adding a simple title page')
             current = cover(current, work / '02-cover.pdf', name)
             warnings.append('The cover is a simple title page, not the original indexed contents page.')
+        confidence, weak_numbers = None, {}
         if options.ocr:
             progress('Making scans searchable (OCR)')
             target = work / '03-ocr.pdf'
-            convert(current, target, options.tesseract, options.language, options.dpi, options.tessdata,
-                    page_timeout=options.page_timeout, progress=page_progress, workers=options.workers)
+            confidence = convert(current, target, options.tesseract, options.language, options.dpi, options.tessdata,
+                    page_timeout=options.page_timeout, progress=page_progress, workers=options.workers,
+                    weak_numbers=weak_numbers)
             current = target
+        content = current          # before numbers and seal, which would hide a blank page
         if options.paginate:
             progress('Adding page numbers')
             current = paginate(current, work / '04-numbered.pdf', progress=page_progress)
@@ -145,11 +150,25 @@ def prepare_case(options: CaseOptions, progress: Callable[[str], None] = lambda 
             if options.max_mb and target.stat().st_size > options.max_mb * 1000 * 1000:
                 raise ValueError(f'{target.name} exceeds the {options.max_mb:g} MB limit. Enable splitting or increase the limit.')
             staged.append(target)
+        report = None
+        if options.check:
+            progress('Checking the finished files')
+            try:
+                result = check_bundle(staged, originals=files, cover_pages=int(options.cover), confidence=confidence,
+                                      weak_numbers=weak_numbers,
+                                      content=content, max_mb=options.max_mb,
+                                      max_pages=options.pages_per_part if options.split else 0, progress=page_progress)
+                report = write_html(result, work / 'Check before filing.html', f'Check before filing: {name}')
+                if result['fix'] or result['look_pages']:
+                    warnings.append(f'{summary(result)}. Open "{report.name}" in the results folder.')
+            except Exception as error:  # the bundle itself is finished: publish it and say the check is missing
+                report = None
+                warnings.append(f'The check before filing could not run ({error}). Check every page yourself.')
         # Reserve the result directory exclusively; only our own paths are written.
         final_dir.mkdir()
         written: list[Path] = []
         try:
-            for part in staged:
+            for part in staged + ([report] if report else []):
                 destination = final_dir / part.name
                 with part.open('rb') as source, destination.open('xb') as target:
                     written.append(destination)
@@ -159,4 +178,4 @@ def prepare_case(options: CaseOptions, progress: Callable[[str], None] = lambda 
                 path.unlink(missing_ok=True)
             final_dir.rmdir()
             raise
-    return written, warnings
+    return [path for path in written if path.suffix == '.pdf'], warnings

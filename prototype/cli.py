@@ -1,6 +1,7 @@
 """Run experimental operations independently; not for production use."""
 import argparse
 from pathlib import Path
+from filing_check import check_bundle, summary, write_html
 from ocr_prototype import MAX_OCR_WORKERS, convert
 from pdf_workflow import compact, compress, cover, merge, paginate, split, stamp
 from photo_scan import photos_to_pdf
@@ -13,6 +14,15 @@ p.add_argument("inputs", nargs="+", type=Path)
 p = commands.add_parser("photos", help="Phone photos -> one PDF, one cleaned A4 page per photo, in the order given")
 p.add_argument("output", type=Path)
 p.add_argument("inputs", nargs="+", type=Path)
+p = commands.add_parser("check", help="Check finished PDFs before filing and write a report of pages to look at")
+p.add_argument("report", type=Path, help="New .html file; put it beside the PDFs so its page links work")
+p.add_argument("parts", nargs="+", type=Path, help="Finished PDFs in filing order")
+p.add_argument("--originals", nargs="+", type=Path, help="The papers that went in, in order")
+p.add_argument("--cover-pages", type=int, default=0)
+p.add_argument("--max-mb", type=float, default=0, help="Court's size limit per file (1 MB = 1,000,000 bytes)")
+p.add_argument("--max-pages", type=int, default=0, help="Court's page limit per file")
+p.add_argument("--first-number", type=int, default=1, help="Number printed on the first numbered page")
+p.add_argument("--unnumbered", type=int, default=0, help="Pages at the front without a number")
 p = commands.add_parser("split")
 p.add_argument("source", type=Path)
 p.add_argument("output_dir", type=Path)
@@ -45,6 +55,12 @@ elif args.command == "photos":
         print(f"page {r['page']}: {r['photo']}: " + ("page edges found" if r["found"] else "edges not sure, whole photo kept")
               + (f"; retake? {', '.join(hints)}" if hints else ""))
     print(args.output)
+elif args.command == "check":
+    result = check_bundle(args.parts, originals=args.originals, cover_pages=args.cover_pages, max_mb=args.max_mb,
+                          max_pages=args.max_pages, first_number=args.first_number, unnumbered=args.unnumbered)
+    print(write_html(result, args.report))
+    print(summary(result))
+    raise SystemExit(1 if result["fix"] else 0)
 elif args.command == "split":
     for path in split(args.source, args.output_dir, args.pages):
         print(path)
